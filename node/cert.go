@@ -2,42 +2,80 @@ package node
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
 	"math/big"
 	"os"
+	"path/filepath"
 	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/wyx2685/v2node/common/file"
 )
 
+// writeFileAtomic writes data to a temporary file in the destination directory,
+// sets permissions, fsyncs, closes, and atomically renames it over targetPath.
+// This prevents Xray-core's hourly setupOcspTicker cert hot-reloader from ever
+// observing a half-written/truncated file (which permanently stops that ticker).
+func writeFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("create dir error: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".v2node-cert-*")
+	if err != nil {
+		return fmt.Errorf("create temp file error: %w", err)
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp file error: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file error: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file error: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file error: %w", err)
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return fmt.Errorf("rename temp file error: %w", err)
+	}
+	renamed = true
+	return nil
+}
+
 func (c *Controller) renewCertTask(_ context.Context) error {
-	// Run the actual (potentially multi-minute, for ACME DNS-01 propagation)
-	// renewal detached from this task's execution-timeout. The generic Task
-	// wrapper (common/task) treats an Execute that runs past min(5*Interval,
-	// 5min)=5min as "the task hung -> reload the whole node", which is wrong
-	// for cert renewal, where a multi-minute runtime is normal, not a hang:
-	// a slow-but-healthy renewal used to spuriously reload the entire node
-	// while the real lego HTTP call kept running orphaned in the background.
-	// This task fires at most once per 24h, so a detached goroutine can't
-	// overlap with itself.
-	//
-	// Errors now log at Error level (was Info, effectively invisible at
-	// production log levels) so a persistently-failing renewal is actually
-	// noticeable before the cert expires.
+	if c.info == nil || c.info.Common == nil || c.info.Common.CertInfo == nil {
+		return nil
+	}
+	certInfo := c.info.Common.CertInfo
+	tag := c.tag
+	// Run ACME renewal detached from Task's 5-minute hang timeout so slow
+	// DNS-01 propagation never spuriously reloads the whole node.
 	go func() {
-		l, err := NewLego(c.info.Common.CertInfo)
+		l, err := NewLego(certInfo)
 		if err != nil {
-			log.WithField("tag", c.tag).Error("renew cert: new lego error: ", err)
+			log.WithField("tag", tag).Error("renew cert: new lego error: ", err)
 			return
 		}
 		if err := l.RenewCert(); err != nil {
-			log.WithField("tag", c.tag).Error("renew cert failed: ", err)
+			log.WithField("tag", tag).Error("renew cert failed: ", err)
 		}
 	}()
 	return nil
@@ -87,52 +125,49 @@ func (c *Controller) requestCert() error {
 }
 
 func generateSelfSslCertificate(domain, certPath, keyPath string) error {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return fmt.Errorf("generate rsa key error: %s", err)
+		return fmt.Errorf("generate ecdsa key error: %w", err)
 	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serialNumber, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return fmt.Errorf("generate serial number error: %w", err)
+	}
+	now := time.Now()
 	tmpl := &x509.Certificate{
 		Version:      3,
-		SerialNumber: big.NewInt(time.Now().Unix()),
+		SerialNumber: serialNumber,
 		Subject: pkix.Name{
 			CommonName: domain,
 		},
 		DNSNames:              []string{domain},
 		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().AddDate(30, 0, 0),
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.AddDate(1, 0, 0),
 	}
-	cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(certPath, os.O_CREATE|os.O_RDWR, 0644)
+	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
 		return err
 	}
-	err = pem.Encode(f, &pem.Block{
+	certPEM := pem.EncodeToMemory(&pem.Block{
 		Type:  "CERTIFICATE",
-		Bytes: cert,
+		Bytes: certDER,
 	})
-	if err != nil {
+	keyPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "EC PRIVATE KEY",
+		Bytes: keyDER,
+	})
+	if err := writeFileAtomic(certPath, certPEM, 0644); err != nil {
 		return err
 	}
-	f, err = os.OpenFile(keyPath, os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
-		return err
-	}
-	err = pem.Encode(f, &pem.Block{
-		// key is an RSA key encoded via MarshalPKCS1PrivateKey - the PEM
-		// block type must say so. Go's own tls.X509KeyPair loader ignores
-		// this field so xray-core's cert loading path never actually broke,
-		// but any tool that trusts the label (openssl, other clients) would
-		// have parsed this as garbage.
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	})
-	if err != nil {
+	if err := writeFileAtomic(keyPath, keyPEM, 0600); err != nil {
 		return err
 	}
 	return nil

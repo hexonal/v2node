@@ -11,7 +11,36 @@ type TrafficCounter struct {
 
 type TrafficStorage struct {
 	UpCounter   atomic.Int64
+	_           [56]byte // pad to 64B cache line to avoid false sharing on multi-core hosts
 	DownCounter atomic.Int64
+	_           [56]byte
+	upXray      XrayTrafficCounter
+	downXray    XrayTrafficCounter
+}
+
+func newTrafficStorage() *TrafficStorage {
+	ts := &TrafficStorage{}
+	ts.upXray.V = &ts.UpCounter
+	ts.downXray.V = &ts.DownCounter
+	return ts
+}
+
+// UpXrayCounter returns a pre-allocated stats.Counter view of UpCounter so
+// callers do not allocate a wrapper struct on every connection.
+func (ts *TrafficStorage) UpXrayCounter() *XrayTrafficCounter {
+	if ts.upXray.V == nil {
+		return &XrayTrafficCounter{V: &ts.UpCounter}
+	}
+	return &ts.upXray
+}
+
+// DownXrayCounter returns a pre-allocated stats.Counter view of DownCounter so
+// callers do not allocate a wrapper struct on every connection.
+func (ts *TrafficStorage) DownXrayCounter() *XrayTrafficCounter {
+	if ts.downXray.V == nil {
+		return &XrayTrafficCounter{V: &ts.DownCounter}
+	}
+	return &ts.downXray
 }
 
 func NewTrafficCounter() *TrafficCounter {
@@ -22,7 +51,7 @@ func (c *TrafficCounter) GetCounter(uuid string) *TrafficStorage {
 	if cts, ok := c.Counters.Load(uuid); ok {
 		return cts.(*TrafficStorage)
 	}
-	newStorage := &TrafficStorage{}
+	newStorage := newTrafficStorage()
 	if cts, loaded := c.Counters.LoadOrStore(uuid, newStorage); loaded {
 		return cts.(*TrafficStorage)
 	}

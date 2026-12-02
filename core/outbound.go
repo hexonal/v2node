@@ -1,25 +1,56 @@
 package core
 
 import (
-	"fmt"
-
 	"encoding/json"
+	"fmt"
 
 	vconf "github.com/wyx2685/v2node/conf"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
 )
 
-// build default freedom outbund
+// applySockopt populates TCP keepalive, user-timeout, congestion control, MSS,
+// window clamp, MPTCP, and custom sockopts onto an xray SocketConfig.
+func applySockopt(ss *conf.SocketConfig, sock *vconf.SockoptConfig) {
+	ss.TCPKeepAliveIdle = sock.ResolvedKeepAliveIdle()
+	ss.TCPKeepAliveInterval = sock.ResolvedKeepAliveInterval()
+	ss.TCPUserTimeout = sock.ResolvedUserTimeout()
+	ss.TCPCongestion = sock.ResolvedCongestion()
+	ss.TCPMaxSeg = sock.ResolvedMaxSeg()
+	ss.TCPWindowClamp = sock.ResolvedWindowClamp()
+	ss.TcpMptcp = sock.ResolvedMptcp()
+	if custom := sock.ResolvedCustomSockopt(); len(custom) > 0 {
+		ss.CustomSockopt = make([]*conf.CustomSockoptConfig, 0, len(custom))
+		for _, c := range custom {
+			ss.CustomSockopt = append(ss.CustomSockopt, &conf.CustomSockoptConfig{
+				Syetem:  c.System,
+				Network: c.Network,
+				Level:   c.Level,
+				Opt:     c.Opt,
+				Value:   c.Value,
+				Type:    c.Type,
+			})
+		}
+	}
+}
+
+// build default freedom outbound
 func buildDefaultOutbound(outCfg vconf.OutboundConfig) (*core.OutboundHandlerConfig, error) {
 	outboundDetourConfig := &conf.OutboundDetourConfig{}
 	outboundDetourConfig.Protocol = "freedom"
 	outboundDetourConfig.Tag = "Default"
-	//sendthrough := "origin"
-	//outboundDetourConfig.SendThrough = &sendthrough
 
+	// Keep FreedomConfig.DomainStrategy aligned with outCfg.ResolvedDomainStrategy()
+	// rather than "AsIs": hexonal/Xray-core's freedom.go attaches a default
+	// private-IP FinalRule to vless/vmess/trojan/hysteria/shadowsocks inbounds,
+	// and when FreedomConfig.DomainStrategy is "AsIs" it falls into an uncached
+	// net.DefaultResolver.LookupIP("ip4") path that bypasses Xray's app/dns
+	// (breaking panel action="dns" unlock rules and in-memory DNS caching).
+	// Also keep SocketConfig.DomainStrategy + HappyEyeballs (with Interleave >= 1)
+	// populated for protocols/paths that reach DialSystem with a domain target.
+	resolvedStrategy := outCfg.ResolvedDomainStrategy()
 	proxySetting := &conf.FreedomConfig{
-		DomainStrategy: outCfg.ResolvedDomainStrategy(),
+		DomainStrategy: resolvedStrategy,
 	}
 	var setting json.RawMessage
 	setting, err := json.Marshal(proxySetting)
@@ -27,42 +58,27 @@ func buildDefaultOutbound(outCfg vconf.OutboundConfig) (*core.OutboundHandlerCon
 		return nil, fmt.Errorf("marshal proxy config error: %s", err)
 	}
 	outboundDetourConfig.Settings = &setting
-	// Without an explicit sockopt, xray-core's dialer skips setsockopt()
-	// entirely (transport/internet/system_dialer.go: `if sockopt != nil`),
-	// so TCP_FASTOPEN_CONNECT never gets set on outbound dials no matter
-	// what net.ipv4.tcp_fastopen sysctl says — the kernel capability alone
-	// doesn't opt a given socket in. This is the client side (the 1 RTT
-	// saved when *we* dial a destination); explicit opt-in required.
+
 	tfo := true
-	// HappyEyeballs enables RFC 8305-style racing: without it DialSystem
-	// picks a single random IP from a multi-address domain and dials only
-	// that one — a dead/slow IPv6 candidate hangs with nothing trying IPv4.
-	// TryDelayMs/MaxConcurrentTry/DomainStrategy are now operator-tunable
-	// (defaults reproduce the old UseIPv4v6 / 250ms / 4); a node with a
-	// broken IPv6 egress can lower TryDelayMs or set DomainStrategy=UseIPv4.
 	he := outCfg.HappyEyeballs
 	sockSettings := &conf.SocketConfig{
-		TFO: tfo,
+		TFO:            tfo,
+		DomainStrategy: resolvedStrategy,
 		HappyEyeballsSettings: &conf.HappyEyeballsConfig{
 			PrioritizeIPv6:   he.ResolvedPrioritizeIPv6(),
 			TryDelayMs:       he.ResolvedTryDelayMs(),
+			Interleave:       he.ResolvedInterleave(),
 			MaxConcurrentTry: he.ResolvedMaxConcurrentTry(),
 		},
 	}
-	if sock := outCfg.Sockopt; sock.HasAny() {
-		sockSettings.TCPKeepAliveIdle = sock.ResolvedKeepAliveIdle()
-		sockSettings.TCPKeepAliveInterval = sock.ResolvedKeepAliveInterval()
-		sockSettings.TCPUserTimeout = sock.ResolvedUserTimeout()
-		sockSettings.TCPCongestion = sock.ResolvedCongestion()
-		sockSettings.TcpMptcp = sock.ResolvedMptcp()
-	}
+	applySockopt(sockSettings, outCfg.Sockopt)
 	outboundDetourConfig.StreamSetting = &conf.StreamConfig{
 		SocketSettings: sockSettings,
 	}
 	return outboundDetourConfig.Build()
 }
 
-// build block outbund
+// build block outbound
 func buildBlockOutbound() (*core.OutboundHandlerConfig, error) {
 	outboundDetourConfig := &conf.OutboundDetourConfig{}
 	outboundDetourConfig.Protocol = "blackhole"

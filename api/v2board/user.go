@@ -2,11 +2,11 @@ package panel
 
 import (
 	"context"
-	"fmt"
-	"strings"
-
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"fmt"
+	"net/http"
+	"strings"
 
 	"github.com/vmihailenco/msgpack/v5"
 )
@@ -31,8 +31,10 @@ type AliveMap struct {
 	Alive map[int]int `json:"alive"`
 }
 
-// GetUserList will pull user from v2board
-func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
+// GetUserList pulls the node's authorized users from the panel.
+// notModified is true only when the panel returned HTTP 304 Not Modified,
+// distinguishing "unchanged" from HTTP 200 with an empty {"users":[]} list.
+func (c *Client) GetUserList(ctx context.Context) (users []UserInfo, notModified bool, err error) {
 	const path = "/api/v1/server/UniProxy/user"
 	r, err := c.client.R().
 		SetContext(ctx).
@@ -41,28 +43,37 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		SetDoNotParseResponse(true).
 		Get(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if r == nil || r.RawResponse == nil {
-		return nil, fmt.Errorf("received nil response or raw response")
+		return nil, false, fmt.Errorf("received nil response or raw response")
 	}
 	defer r.RawResponse.Body.Close()
 
-	if r.StatusCode() == 304 {
-		return nil, nil
+	if r.StatusCode() == http.StatusNotModified {
+		return nil, true, nil
 	}
-	userlist := &UserListBody{}
+	if r.StatusCode() != http.StatusOK {
+		return nil, false, fmt.Errorf("get user list error: unexpected status code %d", r.StatusCode())
+	}
+
+	userlist := &UserListBody{
+		Users: make([]UserInfo, 0),
+	}
 	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
 		decoder := msgpack.NewDecoder(r.RawResponse.Body)
 		if err := decoder.Decode(userlist); err != nil {
-			return nil, fmt.Errorf("decode user list error: %w", err)
+			return nil, false, fmt.Errorf("decode user list error: %w", err)
+		}
+		if userlist.Users == nil {
+			userlist.Users = make([]UserInfo, 0)
 		}
 	} else {
 		dec := jsontext.NewDecoder(r.RawResponse.Body)
 		for {
 			tok, err := dec.ReadToken()
 			if err != nil {
-				return nil, fmt.Errorf("decode user list error: %w", err)
+				return nil, false, fmt.Errorf("decode user list error: %w", err)
 			}
 			if tok.Kind() == '"' && tok.String() == "users" {
 				break
@@ -70,41 +81,35 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		}
 		tok, err := dec.ReadToken()
 		if err != nil {
-			return nil, fmt.Errorf("decode user list error: %w", err)
+			return nil, false, fmt.Errorf("decode user list error: %w", err)
 		}
 		if tok.Kind() != '[' {
-			return nil, fmt.Errorf(`decode user list error: expected "users" array`)
+			return nil, false, fmt.Errorf(`decode user list error: expected "users" array`)
 		}
 		for dec.PeekKind() != ']' {
 			val, err := dec.ReadValue()
 			if err != nil {
-				return nil, fmt.Errorf("decode user list error: read user object: %w", err)
+				return nil, false, fmt.Errorf("decode user list error: read user object: %w", err)
 			}
 			var u UserInfo
 			if err := json.Unmarshal(val, &u); err != nil {
-				return nil, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
+				return nil, false, fmt.Errorf("decode user list error: unmarshal user error: %w", err)
 			}
 			userlist.Users = append(userlist.Users, u)
 		}
 	}
 	c.userEtag = r.Header().Get("ETag")
-	return userlist.Users, nil
+	return userlist.Users, false, nil
 }
 
-// GetUserAlive will fetch the alive_ip count for users
-//
-// Used to convert every failure mode (network error, HTTP >= 399, JSON
-// decode error) into a fabricated success (empty map, nil error). Callers
-// (node/task.go's nodeInfoMonitor, node/controller.go's Start) already
-// correctly special-case a real error by logging it and skipping the
-// AliveList update for that cycle - but with every failure silently
-// reported as "success: no one is online", they instead always overwrote
-// AliveList with an empty map on every transient panel hiccup (network
-// blip, panel restart, 5xx), which briefly disabled device-limit
-// enforcement for every user on this node instead of leaving the last-known
-// state in place until the next successful poll.
+// ResetUserEtag clears the cached user-list ETag so the next GetUserList poll
+// requests a full 200 OK payload (used when applying a fetched user diff fails).
+func (c *Client) ResetUserEtag() {
+	c.userEtag = ""
+}
+
+// GetUserAlive fetches the alive_ip count for users.
 func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
-	c.AliveMap = &AliveMap{}
 	const path = "/api/v1/server/UniProxy/alivelist"
 	r, err := c.client.R().
 		SetContext(ctx).
@@ -116,18 +121,18 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 	if r == nil || r.RawResponse == nil {
 		return nil, fmt.Errorf("get user alive list error: received nil response")
 	}
-	if r.StatusCode() >= 399 {
+	if r.StatusCode() >= http.StatusBadRequest {
 		return nil, fmt.Errorf("get user alive list error: unexpected status code %d", r.StatusCode())
 	}
-	defer r.RawResponse.Body.Close()
-	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
+	alive := &AliveMap{}
+	if err := json.Unmarshal(r.Body(), alive); err != nil {
 		return nil, fmt.Errorf("unmarshal user alive list error: %w", err)
 	}
-	if c.AliveMap.Alive == nil {
-		c.AliveMap.Alive = make(map[int]int)
+	if alive.Alive == nil {
+		alive.Alive = make(map[int]int)
 	}
-
-	return c.AliveMap.Alive, nil
+	c.AliveMap = alive
+	return alive.Alive, nil
 }
 
 type UserTraffic struct {
@@ -136,35 +141,47 @@ type UserTraffic struct {
 	Download int64
 }
 
-// ReportUserTraffic reports the user traffic
+// ReportUserTraffic reports user traffic to the panel. Any non-2xx HTTP status
+// (such as panel 500/502/503/429/401) returns an error so the caller rolls back
+// the drained counters instead of losing traffic silently.
 func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
 	data := make(map[int][]int64, len(userTraffic))
 	for i := range userTraffic {
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
 	}
 	const path = "/api/v1/server/UniProxy/push"
-	_, err := c.client.R().
+	r, err := c.client.R().
 		SetContext(ctx).
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
 	if err != nil {
 		return err
+	}
+	if r == nil {
+		return fmt.Errorf("report user traffic error: received nil response")
+	}
+	if r.StatusCode() >= http.StatusBadRequest {
+		return fmt.Errorf("report user traffic error: unexpected status code %d", r.StatusCode())
 	}
 	return nil
 }
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
 	const path = "/api/v1/server/UniProxy/alive"
-	_, err := c.client.R().
+	r, err := c.client.R().
 		SetContext(ctx).
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
-
 	if err != nil {
 		return err
 	}
-
+	if r == nil {
+		return fmt.Errorf("report online users error: received nil response")
+	}
+	if r.StatusCode() >= http.StatusBadRequest {
+		return fmt.Errorf("report online users error: unexpected status code %d", r.StatusCode())
+	}
 	return nil
 }

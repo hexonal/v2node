@@ -8,6 +8,48 @@ import (
 	panel "github.com/wyx2685/v2node/api/v2board"
 )
 
+// flushTraffic drains and pushes any accumulated traffic to the panel (used on
+// graceful shutdown and before reload so up to push_interval of bytes is not lost).
+func (c *Controller) flushTraffic(ctx context.Context) {
+	if c == nil || c.server == nil || c.apiClient == nil || c.tag == "" {
+		return
+	}
+	userTraffic, _ := c.server.GetUserTrafficSlice(c.tag, 0)
+	if len(userTraffic) == 0 {
+		return
+	}
+	if err := c.apiClient.ReportUserTraffic(ctx, userTraffic); err != nil {
+		log.WithFields(log.Fields{
+			"tag": c.tag,
+			"err": err,
+		}).Warn("Flush user traffic failed")
+		c.server.RollbackUserTraffic(c.tag, userTraffic)
+	} else {
+		log.WithField("tag", c.tag).Infof("Flushed %d users traffic", len(userTraffic))
+	}
+}
+
+func filterOnlineUsersByTraffic(online []panel.OnlineUser, reported []panel.UserTraffic, live map[int]int64, devicemin int) []panel.OnlineUser {
+	if devicemin <= 0 {
+		return online
+	}
+	threshold := int64(devicemin) * 1000
+	trafficByUID := make(map[int]int64, len(reported))
+	for _, t := range reported {
+		trafficByUID[t.UID] += t.Upload + t.Download
+	}
+	for uid, bytes := range live {
+		trafficByUID[uid] += bytes
+	}
+	result := make([]panel.OnlineUser, 0, len(online))
+	for _, u := range online {
+		if trafficByUID[u.UID] >= threshold {
+			result = append(result, u)
+		}
+	}
+	return result
+}
+
 func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 	var reportmin = 0
 	var devicemin = 0
@@ -22,7 +64,7 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
-			}).Info("Report user traffic failed")
+			}).Warn("Report user traffic failed")
 			// GetUserTrafficSlice already zeroed the live counters for this
 			// traffic; a failed report would otherwise lose it permanently.
 			// Add it back so the next push_interval re-sends it instead.
@@ -32,7 +74,6 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 			}
 		} else {
 			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
-			//log.WithField("tag", c.tag).Debugf("User traffic: %+v", userTraffic)
 		}
 	}
 
@@ -42,19 +83,11 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 			"err": err,
 		}).Info("Get online device failed")
 	} else if len(*onlineDevice) > 0 {
-		var result []panel.OnlineUser
-		var nocountUID = make(map[int]struct{})
-		for _, traffic := range userTraffic {
-			total := traffic.Upload + traffic.Download
-			if total < int64(devicemin*1000) {
-				nocountUID[traffic.UID] = struct{}{}
-			}
+		var live map[int]int64
+		if devicemin > 0 {
+			live = c.server.GetUserLiveTraffic(c.tag)
 		}
-		for _, online := range *onlineDevice {
-			if _, ok := nocountUID[online.UID]; !ok {
-				result = append(result, online)
-			}
-		}
+		result := filterOnlineUsersByTraffic(*onlineDevice, userTraffic, live, devicemin)
 		data := make(map[int][]string)
 		for _, onlineuser := range result {
 			// json structure: { UID1:["ip1","ip2"],UID2:["ip3","ip4"] }
@@ -66,7 +99,7 @@ func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 				log.WithFields(log.Fields{
 					"tag": c.tag,
 					"err": err,
-				}).Info("Report online users failed")
+				}).Warn("Report online users failed")
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return err
 				}

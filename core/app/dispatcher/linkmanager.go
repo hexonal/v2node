@@ -23,7 +23,7 @@ func (w *ManagedWriter) Close() error {
 
 type LinkManager struct {
 	links  map[*ManagedWriter]buf.Reader
-	mu     sync.RWMutex
+	mu     sync.Mutex
 	closed bool
 }
 

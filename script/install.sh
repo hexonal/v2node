@@ -40,6 +40,7 @@ VERSION_ARG=""
 API_HOST_ARG=""
 NODE_ID_ARG=""
 API_KEY_ARG=""
+NO_SYSCTL=false
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
@@ -50,8 +51,10 @@ parse_args() {
                 NODE_ID_ARG="$2"; shift 2 ;;
             --api-key)
                 API_KEY_ARG="$2"; shift 2 ;;
+            --no-sysctl)
+                NO_SYSCTL=true; shift ;;
             -h|--help)
-                echo "用法: $0 [版本号] [--api-host URL] [--node-id ID] [--api-key KEY]"
+                echo "用法: $0 [版本号] [--api-host URL] [--node-id ID] [--api-key KEY] [--no-sysctl]"
                 exit 0 ;;
             --*)
                 echo "未知参数: $1"; exit 1 ;;
@@ -64,6 +67,54 @@ parse_args() {
                 fi ;;
         esac
     done
+}
+
+calc_gomemlimit_mib() {
+    local mem_kb limit_mib
+    mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo "")
+    if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [[ "$mem_kb" -gt 0 ]]; then
+        limit_mib=$(( mem_kb * 70 / 100 / 1024 ))
+        if [[ "$limit_mib" -lt 256 ]]; then
+            limit_mib=256
+        elif [[ "$limit_mib" -gt 4096 ]]; then
+            limit_mib=4096
+        fi
+        echo "$limit_mib"
+    else
+        echo "400"
+    fi
+}
+
+tune_kernel_network() {
+    if [[ "$NO_SYSCTL" == true ]]; then
+        echo -e "${yellow}已跳过 Linux 内核网络参数调优 (--no-sysctl)${plain}"
+        return 0
+    fi
+    if [[ ! -w /proc/sys/net/core/somaxconn ]]; then
+        echo -e "${yellow}当前环境无 /proc/sys 写入权限（如受限容器），跳过 sysctl 调优${plain}"
+        return 0
+    fi
+    mkdir -p /etc/sysctl.d >/dev/null 2>&1 || true
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    cat <<'EOF' > /etc/sysctl.d/99-v2node-net.conf
+# v2node high-throughput TCP & QUIC/UDP network tuning
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.core.somaxconn = 8192
+net.ipv4.tcp_fastopen = 3
+EOF
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -p /etc/sysctl.d/99-v2node-net.conf >/dev/null 2>&1 || true
+    fi
+    echo -e "${green}已写入并应用内核网络调优 (/etc/sysctl.d/99-v2node-net.conf)${plain}"
 }
 
 arch=$(uname -m)
@@ -267,13 +318,13 @@ install_v2node() {
     cd /usr/local/v2node/
 
     if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://api.github.com/repos/wyx2685/v2node/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        last_version=$(curl -Ls "https://api.github.com/repos/hexonal/v2node/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
         if [[ ! -n "$last_version" ]]; then
             echo -e "${red}检测 v2node 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 v2node 版本安装${plain}"
             exit 1
         fi
         echo -e "${green}检测到最新版本：${last_version}，开始安装...${plain}"
-        url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        url="https://github.com/hexonal/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
         curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
@@ -281,7 +332,7 @@ install_v2node() {
         fi
     else
     last_version=$version_param
-        url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        url="https://github.com/hexonal/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
         curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
@@ -295,6 +346,8 @@ install_v2node() {
     mkdir /etc/v2node/ -p
     cp geoip.dat /etc/v2node/
     cp geosite.dat /etc/v2node/
+    local mem_limit_mib
+    mem_limit_mib=$(calc_gomemlimit_mib)
     if [[ x"${release}" == x"alpine" ]]; then
         rm /etc/init.d/v2node -f
         cat <<EOF > /etc/init.d/v2node
@@ -306,6 +359,11 @@ description="v2node"
 command="/usr/local/v2node/v2node"
 command_args="server"
 command_user="root"
+
+rc_ulimit="-n 999999"
+export GODEBUG="multipathtcp=0"
+export GOGC="200"
+export GOMEMLIMIT="${mem_limit_mib}MiB"
 
 pidfile="/run/v2node.pid"
 command_background="yes"
@@ -333,6 +391,9 @@ LimitAS=infinity
 LimitRSS=infinity
 LimitCORE=infinity
 LimitNOFILE=999999
+Environment="GODEBUG=multipathtcp=0"
+Environment="GOGC=200"
+Environment="GOMEMLIMIT=${mem_limit_mib}MiB"
 WorkingDirectory=/usr/local/v2node/
 ExecStart=/usr/local/v2node/v2node server
 Restart=always
@@ -375,7 +436,7 @@ EOF
     fi
 
 
-    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/wyx2685/v2node/main/script/v2node.sh
+    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/hexonal/v2node/main/script/v2node.sh
     chmod +x /usr/bin/v2node
 
     cd $cur_dir
@@ -398,7 +459,6 @@ EOF
     echo "v2node uninstall    - 卸载 v2node"
     echo "v2node version      - 查看 v2node 版本"
     echo "------------------------------------------"
-    curl -fsS --max-time 10 "https://api.v-50.me/counter" || true
 
     if [[ $first_install == true ]]; then
         read -rp "检测到你为第一次安装 v2node，是否自动生成 /etc/v2node/config.json？(y/n): " if_generate
@@ -421,4 +481,5 @@ EOF
 parse_args "$@"
 echo -e "${green}开始安装${plain}"
 install_base
+tune_kernel_network
 install_v2node "$VERSION_ARG"

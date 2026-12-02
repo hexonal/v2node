@@ -12,14 +12,12 @@ import (
 )
 
 func (c *Controller) startTasks(node *panel.NodeInfo) {
-	// fetch node info task
 	c.nodeInfoMonitorPeriodic = &task.Task{
 		Name:     "nodeInfoMonitor",
 		Interval: node.PullInterval,
 		Execute:  c.nodeInfoMonitor,
 		ReloadCh: c.server.ReloadCh,
 	}
-	// fetch user list task
 	c.userReportPeriodic = &task.Task{
 		Name:     "reportUserTrafficTask",
 		Interval: node.PushInterval,
@@ -27,7 +25,6 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 		ReloadCh: c.server.ReloadCh,
 	}
 	log.WithField("tag", c.tag).Info("Start monitor node status")
-	// delay to start nodeInfoMonitor
 	_ = c.nodeInfoMonitorPeriodic.Start(false)
 	log.WithField("tag", c.tag).Info("Start report node status")
 	_ = c.userReportPeriodic.Start(false)
@@ -42,14 +39,12 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 				ReloadCh: c.server.ReloadCh,
 			}
 			log.WithField("tag", c.tag).Info("Start renew cert")
-			// delay to start renewCert
 			_ = c.renewCertPeriodic.Start(true)
 		}
 	}
 }
 
 func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
-	// get node info
 	newN, err := c.apiClient.GetNodeInfo(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -64,7 +59,7 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	if newN != nil {
 		log.WithFields(log.Fields{
 			"tag": c.tag,
-		}).Error("Got new node info, reload")
+		}).Warn("Got new node info, triggering reload")
 		if c.server.ReloadCh != nil {
 			select {
 			case c.server.ReloadCh <- struct{}{}:
@@ -73,11 +68,13 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		} else {
 			log.Panic("Reload failed")
 		}
+		// Return immediately so this goroutine does not race with reload()
+		// tearing down the current core/controller.
+		return nil
 	}
 	log.WithField("tag", c.tag).Debug("Node info no change")
 
-	// get user info
-	newU, err := c.apiClient.GetUserList(ctx)
+	newU, notModified, err := c.apiClient.GetUserList(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
@@ -88,33 +85,35 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		}).Error("Get user list failed")
 		return nil
 	}
-	// get user alive
 	newA, err := c.apiClient.GetUserAlive(ctx)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if !notModified {
+				c.apiClient.ResetUserEtag()
+			}
 			return err
 		}
+		// Non-fatal: keep last-known AliveList intact and continue applying any
+		// fetched user list update so an /alivelist hiccup never silently drops
+		// user changes whose ETag was just advanced.
 		log.WithFields(log.Fields{
 			"tag": c.tag,
 			"err": err,
-		}).Error("Get alive list failed")
-		return nil
-	}
-
-	// update alive list
-	if newA != nil {
+		}).Warn("Get alive list failed, keeping existing alive list")
+	} else if newA != nil {
 		c.limiter.AliveList.Store(&newA)
 	}
-	// node no changed, check users
-	if len(newU) == 0 {
+
+	if notModified {
 		log.WithField("tag", c.tag).Debug("User list no change")
 		return nil
 	}
+
 	deleted, added, modified := compareUserList(c.userList, newU)
 	if len(deleted) > 0 {
-		// have deleted users
 		err = c.server.DelUsers(deleted, c.tag, c.info)
 		if err != nil {
+			c.apiClient.ResetUserEtag()
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
@@ -123,13 +122,29 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		}
 	}
 	if len(added) > 0 {
-		// have added users
 		_, err = c.server.AddUsers(&vCore.AddUsersParams{
 			Tag:      c.tag,
 			NodeInfo: c.info,
 			Users:    added,
 		})
 		if err != nil {
+			// Reflect already-deleted users in limiter and c.userList so the next
+			// poll retries AddUsers/modified without trying to delete them twice.
+			if len(deleted) > 0 {
+				c.limiter.UpdateUser(c.tag, nil, deleted, nil)
+				deletedSet := make(map[string]struct{}, len(deleted))
+				for _, u := range deleted {
+					deletedSet[u.Uuid] = struct{}{}
+				}
+				remaining := make([]panel.UserInfo, 0, len(c.userList))
+				for _, u := range c.userList {
+					if _, removed := deletedSet[u.Uuid]; !removed {
+						remaining = append(remaining, u)
+					}
+				}
+				c.userList = remaining
+			}
+			c.apiClient.ResetUserEtag()
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
@@ -138,7 +153,6 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		}
 	}
 	if len(added) > 0 || len(deleted) > 0 || len(modified) > 0 {
-		// update Limiter
 		c.limiter.UpdateUser(c.tag, added, deleted, modified)
 	}
 	c.userList = newU

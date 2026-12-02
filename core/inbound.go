@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdnet "net"
 	"strconv"
 	"strings"
 	"time"
@@ -20,10 +21,13 @@ import (
 	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/infra/conf"
 	coreConf "github.com/xtls/xray-core/infra/conf"
+	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
 type NetworkSettingsProxyProtocol struct {
-	AcceptProxyProtocol bool `json:"acceptProxyProtocol"`
+	AcceptProxyProtocol       bool     `json:"acceptProxyProtocol"`
+	TrustedXForwardedFor      []string `json:"trusted_x_forwarded_for"`
+	TrustedXForwardedForCamel []string `json:"trustedXForwardedFor"`
 }
 
 func (v *V2Core) removeInbound(tag string) error {
@@ -47,6 +51,53 @@ func (v *V2Core) addInbound(config *core.InboundHandlerConfig) error {
 		return err
 	}
 	return nil
+}
+
+// nodeNeedsSniffing reports whether the node has any routing rule that matches
+// on sniffed domains or protocols. Nodes with no such rules can safely skip
+// synchronous first-packet sniffing (avoiding the 200ms TTFB stall on
+// server-speaks-first protocols like SSH/MySQL/SMTP and cachedReader overhead).
+func nodeNeedsSniffing(routes []panel.Route) bool {
+	for _, r := range routes {
+		switch r.Action {
+		case "block", "protocol", "route", "dns":
+			return true
+		}
+	}
+	return false
+}
+
+func applyQuicParams(dst *coreConf.QuicParamsConfig, src *panel.QuicParamsConfig) {
+	if dst == nil || src == nil {
+		return
+	}
+	if p := src.EffectiveBbrProfile(); p != "" {
+		dst.BbrProfile = p
+	}
+	if v := src.EffectiveInitStreamReceiveWindow(); v > 0 {
+		dst.InitStreamReceiveWindow = v
+	}
+	if v := src.EffectiveMaxStreamReceiveWindow(); v > 0 {
+		dst.MaxStreamReceiveWindow = v
+	}
+	if v := src.EffectiveInitConnReceiveWindow(); v > 0 {
+		dst.InitConnectionReceiveWindow = v
+	}
+	if v := src.EffectiveMaxConnReceiveWindow(); v > 0 {
+		dst.MaxConnectionReceiveWindow = v
+	}
+	if v := src.EffectiveMaxIncomingStreams(); v > 0 {
+		dst.MaxIncomingStreams = v
+	}
+	if v := src.EffectiveMaxIdleTimeout(); v > 0 {
+		dst.MaxIdleTimeout = v
+	}
+	if v := src.EffectiveKeepAlivePeriod(); v > 0 {
+		dst.KeepAlivePeriod = v
+	}
+	if src.EffectiveDisablePathMTUDiscovery() {
+		dst.DisablePathMTUDiscovery = true
+	}
 }
 
 // BuildInbound build Inbound config for different protocol
@@ -77,12 +128,18 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string, nodeCfg *vconf.NodeConfi
 	if err != nil {
 		return nil, err
 	}
-	// Set network protocol
+	// Set network protocol & optional proxy/XFF headers from NetworkSettings
+	var fallbackXFF []string
 	if len(nodeInfo.Common.NetworkSettings) > 0 {
 		n := &NetworkSettingsProxyProtocol{}
 		err := json.Unmarshal(nodeInfo.Common.NetworkSettings, n)
 		if err != nil {
 			return nil, fmt.Errorf("unmarshal network settings error: %s", err)
+		}
+		if len(n.TrustedXForwardedFor) > 0 {
+			fallbackXFF = n.TrustedXForwardedFor
+		} else if len(n.TrustedXForwardedForCamel) > 0 {
+			fallbackXFF = n.TrustedXForwardedForCamel
 		}
 		if n.AcceptProxyProtocol {
 			if in.StreamSetting == nil {
@@ -94,26 +151,27 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string, nodeCfg *vconf.NodeConfi
 					},
 				}
 			} else {
-				in.StreamSetting.SocketSettings = &coreConf.SocketConfig{
-					AcceptProxyProtocol: n.AcceptProxyProtocol,
+				if in.StreamSetting.SocketSettings == nil {
+					in.StreamSetting.SocketSettings = &coreConf.SocketConfig{}
 				}
+				in.StreamSetting.SocketSettings.AcceptProxyProtocol = n.AcceptProxyProtocol
 			}
 		}
 	}
-	// Set socket settings for trusted X-Forwarded-For headers
-	if len(nodeInfo.Common.TrustedXForwardedFor) > 0 {
-		// Used to hard-error here if StreamSetting was still nil - but e.g. a
-		// shadowsocks node with no NetworkSettings configured never gets a
-		// StreamSetting from buildShadowsocks, so setting TrustedXForwardedFor
-		// on such a node failed the whole inbound build for no real reason.
-		// Auto-create instead, same as the Sockopt block further down.
+	// Set socket settings for trusted X-Forwarded-For headers (top-level canonical,
+	// falling back to network_settings if provided there).
+	trustedXFF := nodeInfo.Common.TrustedXForwardedFor
+	if len(trustedXFF) == 0 {
+		trustedXFF = fallbackXFF
+	}
+	if len(trustedXFF) > 0 {
 		if in.StreamSetting == nil {
 			in.StreamSetting = &coreConf.StreamConfig{}
 		}
 		if in.StreamSetting.SocketSettings == nil {
 			in.StreamSetting.SocketSettings = &coreConf.SocketConfig{}
 		}
-		in.StreamSetting.SocketSettings.TrustedXForwardedFor = nodeInfo.Common.TrustedXForwardedFor
+		in.StreamSetting.SocketSettings.TrustedXForwardedFor = trustedXFF
 	}
 
 	// Set server port
@@ -127,11 +185,16 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string, nodeCfg *vconf.NodeConfi
 	// Set Listen IP address
 	ipAddress := net.ParseAddress(nodeInfo.Common.ListenIP)
 	in.ListenOn = &coreConf.Address{Address: ipAddress}
-	// Set SniffingConfig (per-node configurable; nil Sniffing keeps the old
-	// hardcoded default of enabled + http/tls/quic). Enabled=false leaves
-	// in.SniffingConfig nil so xray does no sniffing at all.
+	// Set SniffingConfig: honor explicit per-node Sniffing.Enabled if set;
+	// otherwise enable automatically only when the node has domain/protocol
+	// routing rules (and default RouteOnly=true so destinations aren't rewritten
+	// for redundant exit-side DNS lookups).
 	sn := nodeCfg.Sniffing
-	if sn.ResolvedEnabled() {
+	sniffEnabled := nodeNeedsSniffing(nodeInfo.Common.Routes)
+	if sn.HasExplicitEnabled() {
+		sniffEnabled = sn.ResolvedEnabled()
+	}
+	if sniffEnabled {
 		in.SniffingConfig = &coreConf.SniffingConfig{
 			Enabled:      true,
 			DestOverride: coreConf.StringList(sn.ResolvedDestOverride()),
@@ -154,7 +217,7 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string, nodeCfg *vconf.NodeConfi
 				in.StreamSetting = &coreConf.StreamConfig{}
 			}
 			in.StreamSetting.Security = "tls"
-			in.StreamSetting.TLSSettings = &coreConf.TLSConfig{
+			tlsCfg := &coreConf.TLSConfig{
 				Certs: []*coreConf.TLSCertConfig{
 					{
 						CertFile:     nodeInfo.Common.CertInfo.CertFile,
@@ -162,12 +225,32 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string, nodeCfg *vconf.NodeConfi
 						OcspStapling: 3600,
 					},
 				},
-				RejectUnknownSNI: nodeInfo.Common.CertInfo.RejectUnknownSni,
+				RejectUnknownSNI:        nodeInfo.Common.CertInfo.RejectUnknownSni,
+				MinVersion:              nodeInfo.Common.TlsSettings.EffectiveMinVersion(),
+				EnableSessionResumption: nodeInfo.Common.TlsSettings.EffectiveEnableSessionResumption(),
 			}
-			if nodeInfo.Type == "hysteria2" || nodeInfo.Type == "tuic" {
+			echKeys, err := nodeInfo.Common.TlsSettings.EffectiveEchServerKeys()
+			if err != nil {
+				return nil, fmt.Errorf("node %d: invalid ECH server keys: %w", nodeInfo.Id, err)
+			}
+			if echKeys != "" {
+				rawKeys, err := base64.StdEncoding.DecodeString(echKeys)
+				if err != nil {
+					return nil, fmt.Errorf("node %d: decode ECH server keys: %w", nodeInfo.Id, err)
+				}
+				if _, err := xtls.ConvertToGoECHKeys(rawKeys); err != nil {
+					return nil, fmt.Errorf("node %d: invalid ECH server keys binary format: %w", nodeInfo.Id, err)
+				}
+				tlsCfg.ECHServerKeys = echKeys
+			}
+			if len(nodeInfo.Common.TlsSettings.Alpn) > 0 {
+				alpnList := coreConf.StringList(nodeInfo.Common.TlsSettings.Alpn)
+				tlsCfg.ALPN = &alpnList
+			} else if nodeInfo.Type == "hysteria2" || nodeInfo.Type == "tuic" {
 				alpnList := &coreConf.StringList{"h3"}
-				in.StreamSetting.TLSSettings.ALPN = alpnList
+				tlsCfg.ALPN = alpnList
 			}
+			in.StreamSetting.TLSSettings = tlsCfg
 		}
 	case panel.Reality:
 		if in.StreamSetting == nil {
@@ -181,24 +264,52 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string, nodeCfg *vconf.NodeConfi
 		if dest == "" {
 			dest = v.TlsSettings.PrimaryServerName()
 		}
-		xver := v.TlsSettings.Xver
-		d, err := json.Marshal(fmt.Sprintf(
-			"%s:%s",
-			dest,
-			v.TlsSettings.ServerPort))
+		destAddr := dest
+		if !strings.HasPrefix(dest, "/") && !strings.HasPrefix(dest, "@") {
+			if _, _, splitErr := stdnet.SplitHostPort(dest); splitErr != nil {
+				port := string(v.TlsSettings.ServerPort)
+				if port == "" {
+					port = "443"
+				}
+				destAddr = stdnet.JoinHostPort(dest, port)
+			}
+		}
+		xver := uint64(v.TlsSettings.Xver)
+		d, err := json.Marshal(destAddr)
 		if err != nil {
 			return nil, fmt.Errorf("marshal reality dest error: %s", err)
 		}
-		in.StreamSetting.REALITYSettings = &coreConf.REALITYConfig{
+		minClientVer := v.TlsSettings.EffectiveMinClientVer()
+		if minClientVer == "" {
+			minClientVer = "0.0.1"
+		}
+		realityCfg := &coreConf.REALITYConfig{
 			Dest:         d,
 			Xver:         xver,
 			Show:         false,
 			ServerNames:  serverNames,
 			PrivateKey:   v.TlsSettings.PrivateKey,
-			MinClientVer: "0.0.1",
+			MinClientVer: minClientVer,
+			MaxClientVer: v.TlsSettings.EffectiveMaxClientVer(),
+			MaxTimeDiff:  v.TlsSettings.EffectiveMaxTimeDiff(),
 			ShortIds:     shortIds,
-			Mldsa65Seed:  v.TlsSettings.Mldsa65Seed,
+			Mldsa65Seed:  v.TlsSettings.EffectiveMldsa65Seed(),
 		}
+		if lfu := v.TlsSettings.EffectiveLimitFallbackUpload(); lfu != nil {
+			realityCfg.LimitFallbackUpload = coreConf.LimitFallback{
+				AfterBytes:       lfu.EffectiveAfterBytes(),
+				BytesPerSec:      lfu.EffectiveBytesPerSec(),
+				BurstBytesPerSec: lfu.EffectiveBurstBytesPerSec(),
+			}
+		}
+		if lfd := v.TlsSettings.EffectiveLimitFallbackDownload(); lfd != nil {
+			realityCfg.LimitFallbackDownload = coreConf.LimitFallback{
+				AfterBytes:       lfd.EffectiveAfterBytes(),
+				BytesPerSec:      lfd.EffectiveBytesPerSec(),
+				BurstBytesPerSec: lfd.EffectiveBurstBytesPerSec(),
+			}
+		}
+		in.StreamSetting.REALITYSettings = realityCfg
 	case panel.None:
 		break
 	default:
@@ -286,40 +397,48 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string, nodeCfg *vconf.NodeConfi
 			log.Warnf("node %d: finalmask_tcp=xmc is only wired for vless/vmess/trojan/anytls over tcp; protocol=%s ignored", nodeInfo.Id, nodeInfo.Type)
 		}
 	}
-	// Server-side TCP_FASTOPEN is opt-in per node via inboundTFO (default
-	// false). On the currently deployed nodes' kernel, setsockopt(
-	// TCP_FASTOPEN, 256) returns ENOPROTOOPT ("protocol not available") —
-	// confirmed via live logs, not a config mistake, likely a cloud-kernel
-	// restriction on this specific sockopt even with net.ipv4.tcp_fastopen=3
-	// set and visible in-container. Non-fatal (connection still completes
-	// without TFO) but pure log noise with no benefit there, hence default
-	// off — kept configurable since a different host/kernel may support it.
-	// Client-side TCP_FASTOPEN_CONNECT in outbound.go is unaffected and
-	// confirmed working regardless of this setting.
-	inboundTFO := nodeCfg.InboundTFO
-	sock := nodeCfg.Sockopt
-	if inboundTFO || sock.HasAny() {
-		if in.StreamSetting == nil {
-			in.StreamSetting = &coreConf.StreamConfig{}
-		}
-		if in.StreamSetting.SocketSettings == nil {
-			in.StreamSetting.SocketSettings = &coreConf.SocketConfig{}
-		}
-		ss := in.StreamSetting.SocketSettings
-		if inboundTFO {
-			ss.TFO = true
-		}
-		// Only touch these fields when the operator set any sockopt, so the
-		// no-config path attaches nothing extra and reuses whatever
-		// SocketSettings AcceptProxyProtocol may have created above.
-		if sock.HasAny() {
-			ss.TCPKeepAliveIdle = sock.ResolvedKeepAliveIdle()
-			ss.TCPKeepAliveInterval = sock.ResolvedKeepAliveInterval()
-			ss.TCPUserTimeout = sock.ResolvedUserTimeout()
-			ss.TCPCongestion = sock.ResolvedCongestion()
-			ss.TcpMptcp = sock.ResolvedMptcp()
+	// Wire XHTTP/3 QUIC transport parameters when XHTTP/SplitHTTP runs over H3
+	// or explicit QuicParams are provided by the panel.
+	if netLower := strings.ToLower(nodeInfo.Common.Network); netLower == "xhttp" || netLower == "splithttp" {
+		qp := nodeInfo.Common.EffectiveQuicParams()
+		isH3 := in.StreamSetting != nil && in.StreamSetting.TLSSettings != nil &&
+			in.StreamSetting.TLSSettings.ALPN != nil &&
+			len(*in.StreamSetting.TLSSettings.ALPN) == 1 &&
+			(*in.StreamSetting.TLSSettings.ALPN)[0] == "h3"
+		if qp.HasAny() || isH3 {
+			if in.StreamSetting == nil {
+				t := coreConf.TransportProtocol("splithttp")
+				in.StreamSetting = &coreConf.StreamConfig{Network: &t}
+			}
+			if in.StreamSetting.FinalMask == nil {
+				in.StreamSetting.FinalMask = &coreConf.FinalMask{}
+			}
+			if in.StreamSetting.FinalMask.QuicParams == nil {
+				in.StreamSetting.FinalMask.QuicParams = &coreConf.QuicParamsConfig{}
+			}
+			applyQuicParams(in.StreamSetting.FinalMask.QuicParams, qp)
+			if isH3 && in.StreamSetting.FinalMask.QuicParams.MaxIncomingStreams == 0 {
+				// Raise XHTTP/3 max concurrent streams from quic-go's 100 default to match Hysteria2.
+				in.StreamSetting.FinalMask.QuicParams.MaxIncomingStreams = 1024
+			}
 		}
 	}
+
+	// Server-side TCP_FASTOPEN remains opt-in per node via InboundTFO (default
+	// false: cloud kernels often return ENOPROTOOPT for TCP_FASTOPEN).
+	// TCP KeepAlive (30s/15s) and TCP_USER_TIMEOUT (20s) default on so half-open
+	// dead clients (including 24h Linux splice connections) are promptly reaped.
+	if in.StreamSetting == nil {
+		in.StreamSetting = &coreConf.StreamConfig{}
+	}
+	if in.StreamSetting.SocketSettings == nil {
+		in.StreamSetting.SocketSettings = &coreConf.SocketConfig{}
+	}
+	ss := in.StreamSetting.SocketSettings
+	if nodeCfg.InboundTFO {
+		ss.TFO = true
+	}
+	applySockopt(ss, nodeCfg.Sockopt)
 	in.Tag = tag
 	return in.Build()
 }
@@ -514,17 +633,33 @@ func buildShadowsocks(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourC
 	settings := &coreConf.ShadowsocksServerConfig{
 		Cipher: s.Cipher,
 	}
-	p := make([]byte, 32)
-	_, err := rand.Read(p)
-	if err != nil {
-		return fmt.Errorf("generate random password error: %s", err)
-	}
-	randomPasswd := hex.EncodeToString(p)
+	var randomPasswd string
 	cipher := s.Cipher
 	if s.ServerKey != "" {
+		// Multi-user Shadowsocks-2022 (SIP022 EIH) only supports AES-GCM ciphers
+		// and expects exact 16-byte / 32-byte base64-encoded user PSKs.
+		var keyLen int
+		switch s.Cipher {
+		case "2022-blake3-aes-128-gcm":
+			keyLen = 16
+		case "2022-blake3-aes-256-gcm":
+			keyLen = 32
+		default:
+			return fmt.Errorf("unsupported multi-user shadowsocks-2022 cipher: %s", s.Cipher)
+		}
+		p := make([]byte, keyLen)
+		if _, err := rand.Read(p); err != nil {
+			return fmt.Errorf("generate random password error: %s", err)
+		}
 		settings.Password = s.ServerKey
-		randomPasswd = base64.StdEncoding.EncodeToString([]byte(randomPasswd))
+		randomPasswd = base64.StdEncoding.EncodeToString(p)
 		cipher = ""
+	} else {
+		p := make([]byte, 32)
+		if _, err := rand.Read(p); err != nil {
+			return fmt.Errorf("generate random password error: %s", err)
+		}
+		randomPasswd = hex.EncodeToString(p)
 	}
 	defaultSSuser := &coreConf.ShadowsocksUserConfig{
 		Cipher:   cipher,
@@ -612,16 +747,20 @@ func buildHysteria2(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourCon
 	// gated the force-brutal branch, and Ignore_Client_Bandwidth=true fell
 	// through to no QuicParams at all / plain BBR) — backwards relative to
 	// what the field name promises.
-	if s.UpMbps > 0 || s.DownMbps > 0 {
-		congestion := "brutal"
-		if s.Ignore_Client_Bandwidth {
-			congestion = "force-brutal"
+	qp := s.EffectiveQuicParams()
+	if s.UpMbps > 0 || s.DownMbps > 0 || qp.HasAny() {
+		qpc := &coreConf.QuicParamsConfig{}
+		if s.UpMbps > 0 || s.DownMbps > 0 {
+			congestion := "brutal"
+			if s.Ignore_Client_Bandwidth {
+				congestion = "force-brutal"
+			}
+			qpc.Congestion = congestion
+			qpc.BrutalUp = up
+			qpc.BrutalDown = down
 		}
-		finalmask.QuicParams = &coreConf.QuicParamsConfig{
-			Congestion: congestion,
-			BrutalUp:   up,
-			BrutalDown: down,
-		}
+		applyQuicParams(qpc, qp)
+		finalmask.QuicParams = qpc
 	}
 	if s.Obfs != "" && s.ObfsPassword != "" {
 		// Was fmt.Sprintf(`{"password":"%s"}`, s.ObfsPassword) - a password
@@ -673,7 +812,7 @@ func buildTuic(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourConfig) 
 	}
 	settings := &coreConf.TuicServerConfig{
 		CongestionControl: congestionControl,
-		ZeroRttHandshake:  s.ZeroRTTHandshake,
+		ZeroRttHandshake:  bool(s.ZeroRTTHandshake),
 	}
 	t := coreConf.TransportProtocol("tuic")
 	inbound.StreamSetting = &coreConf.StreamConfig{Network: &t}

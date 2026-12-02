@@ -107,7 +107,7 @@ before_show_menu() {
 }
 
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/wyx2685/v2node/master/script/install.sh)
+    bash <(curl -Ls https://raw.githubusercontent.com/hexonal/v2node/main/script/install.sh)
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -123,7 +123,7 @@ update() {
     else
         version=$2
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/wyx2685/v2node/master/script/install.sh) $version
+    bash <(curl -Ls https://raw.githubusercontent.com/hexonal/v2node/main/script/install.sh) $version
     if [[ $? == 0 ]]; then
         echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
         exit
@@ -307,7 +307,7 @@ show_log() {
 }
 
 update_shell() {
-    wget -O /usr/bin/v2node -N --no-check-certificate https://raw.githubusercontent.com/wyx2685/v2node/master/script/v2node.sh
+    wget -O /usr/bin/v2node -N https://raw.githubusercontent.com/hexonal/v2node/main/script/v2node.sh
     if [[ $? != 0 ]]; then
         echo ""
         echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
@@ -472,6 +472,106 @@ generate_config_file() {
     generate_v2node_config "$api_host" "$node_id" "$api_key"
 }
 
+# 内核网络性能调优 (BBR + FQ + 16MB UDP/TCP 缓冲)
+tune_network() {
+    if [[ ! -w /proc/sys/net/core/somaxconn ]]; then
+        echo -e "${red}当前环境无 /proc/sys 写入权限（如受限容器），无法应用 sysctl 调优${plain}"
+        if [[ $# == 0 ]]; then
+            before_show_menu
+        fi
+        return 1
+    fi
+    mkdir -p /etc/sysctl.d >/dev/null 2>&1 || true
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    cat <<'EOF' > /etc/sysctl.d/99-v2node-net.conf
+# v2node high-throughput TCP & QUIC/UDP network tuning
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.core.somaxconn = 8192
+net.ipv4.tcp_fastopen = 3
+EOF
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -p /etc/sysctl.d/99-v2node-net.conf
+    fi
+    echo -e "${green}Linux 内核网络调优已写入 /etc/sysctl.d/99-v2node-net.conf 并生效！${plain}"
+    if [[ $# == 0 ]]; then
+        before_show_menu
+    fi
+}
+
+# 可选 Hysteria2 服务端 UDP 端口跳跃 DNAT 助手 (nftables / iptables)
+setup_udphop() {
+    local action="${1:-}"
+    local port_range="${2:-}"
+    local target_port="${3:-}"
+    local interactive=false
+    if [[ -z "$action" ]]; then
+        interactive=true
+        echo "Hysteria2 服务端 UDP 端口跳跃助手 (将一段 UDP 端口重定向至节点监听端口)"
+        read -rp "请选择操作 [add/clear] (默认 add): " action
+        action=${action:-add}
+    fi
+    case "$action" in
+        add)
+            if [[ -z "$port_range" ]]; then
+                read -rp "输入外部跳跃端口范围 [如 20000-50000]: " port_range
+            fi
+            if [[ -z "$target_port" ]]; then
+                read -rp "输入 Hysteria2 监听端口 [如 443]: " target_port
+            fi
+            if [[ ! "$port_range" =~ ^[0-9]+-[0-9]+$ ]] || [[ ! "$target_port" =~ ^[0-9]+$ ]]; then
+                echo -e "${red}参数无效，格式示例: v2node udphop add 20000-50000 443${plain}"
+                return 1
+            fi
+            local start_port="${port_range%-*}"
+            local end_port="${port_range#*-}"
+            if [[ "$start_port" -lt 1 || "$end_port" -gt 65535 || "$start_port" -ge "$end_port" || "$target_port" -lt 1 || "$target_port" -gt 65535 ]]; then
+                echo -e "${red}端口范围无效 (须满足 1 <= start < end <= 65535)${plain}"
+                return 1
+            fi
+            if command -v nft >/dev/null 2>&1; then
+                nft add table inet v2node_udphop
+                nft "add chain inet v2node_udphop prerouting { type nat hook prerouting priority dstnat; policy accept; }"
+                nft flush chain inet v2node_udphop prerouting
+                nft add rule inet v2node_udphop prerouting udp dport "${start_port}-${end_port}" redirect to ":${target_port}"
+                echo -e "${green}已通过 nftables 配置 UDP ${start_port}-${end_port} -> :${target_port} 端口跳跃${plain}"
+            elif command -v iptables >/dev/null 2>&1; then
+                iptables -t nat -A PREROUTING -p udp --dport "${start_port}:${end_port}" -j REDIRECT --to-ports "${target_port}"
+                if command -v ip6tables >/dev/null 2>&1; then
+                    ip6tables -t nat -A PREROUTING -p udp --dport "${start_port}:${end_port}" -j REDIRECT --to-ports "${target_port}" 2>/dev/null || true
+                fi
+                echo -e "${green}已通过 iptables 配置 UDP ${start_port}:${end_port} -> :${target_port} 端口跳跃${plain}"
+            else
+                echo -e "${red}未找到 nft 或 iptables 命令${plain}"
+                return 1
+            fi
+            ;;
+        clear)
+            if command -v nft >/dev/null 2>&1; then
+                nft delete table inet v2node_udphop 2>/dev/null || true
+                echo -e "${green}已清理 nftables v2node_udphop 端口跳跃表${plain}"
+            else
+                echo -e "${yellow}请使用 iptables -t nat -L PREROUTING --line-numbers 手动确认并删除对应 REDIRECT 规则${plain}"
+            fi
+            ;;
+        *)
+            echo "用法: v2node udphop add <start-end> <listen_port> | v2node udphop clear"
+            return 1
+            ;;
+    esac
+    if [[ "$interactive" == true ]]; then
+        before_show_menu
+    fi
+}
+
 # 放开防火墙端口
 open_ports() {
     systemctl stop firewalld.service 2>/dev/null
@@ -501,6 +601,8 @@ show_usage() {
     echo "v2node disable      - 取消 v2node 开机自启"
     echo "v2node log          - 查看 v2node 日志"
     echo "v2node x25519       - 生成 x25519 密钥"
+    echo "v2node tune         - 应用 Linux BBR/FQ/UDP 缓冲网络调优"
+    echo "v2node udphop       - 配置/清理 Hysteria2 UDP 端口跳跃"
     echo "v2node generate     - 生成 v2node 配置文件"
     echo "v2node update       - 更新 v2node"
     echo "v2node update x.x.x - 安装 v2node 指定版本"
@@ -513,7 +615,7 @@ show_usage() {
 show_menu() {
     echo -e "
   ${green}v2node 后端管理脚本，${plain}${red}不适用于docker${plain}
---- https://github.com/wyx2685/v2node ---
+--- https://github.com/hexonal/v2node ---
   ${green}0.${plain} 修改配置
 ————————————————
   ${green}1.${plain} 安装 v2node
@@ -533,11 +635,13 @@ show_menu() {
   ${green}12.${plain} 升级 v2node 维护脚本
   ${green}13.${plain} 生成 v2node 配置文件
   ${green}14.${plain} 放行 VPS 的所有网络端口
-  ${green}15.${plain} 退出脚本
+  ${green}15.${plain} 应用 Linux 内核网络调优 (BBR/FQ/UDP 缓冲)
+  ${green}16.${plain} 配置/清理 Hysteria2 UDP 端口跳跃
+  ${green}17.${plain} 退出脚本
  "
  #后续更新可加入上方字符串中
     show_status
-    echo && read -rp "请输入选择 [0-15]: " num
+    echo && read -rp "请输入选择 [0-17]: " num
 
     case "${num}" in
         0) config ;;
@@ -555,8 +659,10 @@ show_menu() {
         12) update_shell ;;
         13) generate_config_file ;;
         14) open_ports ;;
-        15) exit ;;
-        *) echo -e "${red}请输入正确的数字 [0-15]${plain}" ;;
+        15) tune_network ;;
+        16) setup_udphop ;;
+        17) exit ;;
+        *) echo -e "${red}请输入正确的数字 [0-17]${plain}" ;;
     esac
 }
 
@@ -570,6 +676,9 @@ if [[ $# > 0 ]]; then
         "enable") check_install 0 && enable 0 ;;
         "disable") check_install 0 && disable 0 ;;
         "log") check_install 0 && show_log 0 ;;
+        "x25519") shift; check_install 0 && /usr/local/v2node/v2node x25519 "$@" ;;
+        "tune") tune_network 0 ;;
+        "udphop") shift; setup_udphop "$@" ;;
         "update") check_install 0 && update 0 $2 ;;
         "config") config $* ;;
         "generate") generate_config_file ;;

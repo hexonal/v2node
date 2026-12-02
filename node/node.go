@@ -20,8 +20,9 @@ func New(nodes []conf.NodeConfig) (*Node, error) {
 		controllers: make([]*Controller, len(nodes)),
 		NodeInfos:   make([]*panel.NodeInfo, len(nodes)),
 	}
-	for i, node := range nodes {
-		p, err := panel.New(&node)
+	for i := range nodes {
+		cfg := nodes[i]
+		p, err := panel.New(&cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -29,32 +30,50 @@ func New(nodes []conf.NodeConfig) (*Node, error) {
 		if err != nil {
 			return nil, err
 		}
-		n.controllers[i] = NewController(p, &node, info)
+		n.controllers[i] = NewController(p, &cfg, info)
 		n.NodeInfos[i] = info
 	}
 	return n, nil
 }
 
 func (n *Node) Start(nodes []conf.NodeConfig, core *core.V2Core) error {
-	for i, node := range nodes {
+	for i := range nodes {
 		err := n.controllers[i].Start(core)
 		if err != nil {
+			// Roll back previously started controllers on partial startup failure.
+			for j := i - 1; j >= 0; j-- {
+				if closeErr := n.controllers[j].Close(); closeErr != nil {
+					log.Errorf("rollback close controller %d failed: %v", j, closeErr)
+				}
+			}
 			return fmt.Errorf("start node controller [%s-%d] error: %s",
-				node.APIHost,
-				node.NodeID,
+				nodes[i].APIHost,
+				nodes[i].NodeID,
 				err)
 		}
 	}
 	return nil
 }
 
+// FlushTraffic performs a best-effort push of pending user traffic across all
+// controllers (used before graceful shutdown and hot reload).
+func (n *Node) FlushTraffic(ctx context.Context) {
+	if n == nil {
+		return
+	}
+	for _, c := range n.controllers {
+		if c != nil {
+			c.flushTraffic(ctx)
+		}
+	}
+}
+
 func (n *Node) Close() error {
-	// Used to return on the first controller's Close() error, which skipped
-	// Close() (and its task/ticker shutdown, limiter cleanup, DelNode) for
-	// every controller after it. One controller failing to close must not
-	// leave the rest running against a shutting-down process.
 	var firstErr error
 	for _, c := range n.controllers {
+		if c == nil {
+			continue
+		}
 		if err := c.Close(); err != nil {
 			log.Errorf("close controller failed: %v", err)
 			if firstErr == nil {

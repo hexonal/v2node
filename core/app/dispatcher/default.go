@@ -6,6 +6,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wyx2685/v2node/common/counter"
@@ -23,10 +24,8 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
 )
@@ -35,8 +34,9 @@ var errSniffingTimeout = errors.New("timeout on sniffing")
 
 type cachedReader struct {
 	sync.Mutex
-	reader buf.TimeoutReader
-	cache  buf.MultiBuffer
+	reader  buf.TimeoutReader
+	cache   buf.MultiBuffer
+	drained atomic.Bool
 }
 
 func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
@@ -63,27 +63,30 @@ func (r *cachedReader) readInternal() buf.MultiBuffer {
 	if r.cache != nil && !r.cache.IsEmpty() {
 		mb := r.cache
 		r.cache = nil
+		r.drained.Store(true)
 		return mb
 	}
-
+	r.drained.Store(true)
 	return nil
 }
 
 func (r *cachedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	mb := r.readInternal()
-	if mb != nil {
+	if r.drained.Load() {
+		return r.reader.ReadMultiBuffer()
+	}
+	if mb := r.readInternal(); mb != nil {
 		return mb, nil
 	}
-
 	return r.reader.ReadMultiBuffer()
 }
 
 func (r *cachedReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
-	mb := r.readInternal()
-	if mb != nil {
+	if r.drained.Load() {
+		return r.reader.ReadMultiBufferTimeout(timeout)
+	}
+	if mb := r.readInternal(); mb != nil {
 		return mb, nil
 	}
-
 	return r.reader.ReadMultiBufferTimeout(timeout)
 }
 
@@ -92,18 +95,15 @@ func (r *cachedReader) Interrupt() {
 	if r.cache != nil {
 		r.cache = buf.ReleaseMulti(r.cache)
 	}
+	r.drained.Store(true)
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
-	}
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
 	ohm          outbound.Manager
 	router       routing.Router
-	policy       policy.Manager
-	stats        stats.Manager
 	fdns         dns.FakeDNSEngine
 	Counter      sync.Map
 	LinkManagers sync.Map // map[string]*LinkManager
@@ -112,11 +112,11 @@ type DefaultDispatcher struct {
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
 		d := new(DefaultDispatcher)
-		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, dc dns.Client) error {
+		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, dc dns.Client) error {
 			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
 				d.fdns = fdns
 			})
-			return d.Init(config.(*Config), om, router, pm, sm)
+			return d.Init(config.(*Config), om, router)
 		}); err != nil {
 			return nil, err
 		}
@@ -125,11 +125,9 @@ func init() {
 }
 
 // Init initializes DefaultDispatcher.
-func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager) error {
+func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router routing.Router) error {
 	d.ohm = om
 	d.router = router
-	d.policy = pm
-	d.stats = sm
 	return nil
 }
 
@@ -202,8 +200,8 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			// user's throughput/CPU looking different from an unlimited one.
 			errors.LogInfo(ctx, "speed limit active for ", user.Email, ", disabling kernel splice for this connection")
 			sessionInbound.CanSpliceCopy = 3
-			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, w)
-			outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, w)
+			inboundLink.Writer = rate.NewRateLimitWriter(ctx, inboundLink.Writer, w)
+			outboundLink.Writer = rate.NewRateLimitWriter(ctx, outboundLink.Writer, w)
 		}
 		var t *counter.TrafficCounter
 		if c, ok := d.Counter.Load(sessionInbound.Tag); ok {
@@ -216,14 +214,12 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 		}
 
 		ts := t.GetCounter(user.Email)
-		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
-		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
 		inboundLink.Writer = &dispatcher.SizeStatWriter{
-			Counter: upcounter,
+			Counter: ts.UpXrayCounter(),
 			Writer:  inboundLink.Writer,
 		}
 		outboundLink.Writer = &dispatcher.SizeStatWriter{
-			Counter: downcounter,
+			Counter: ts.DownXrayCounter(),
 			Writer:  outboundLink.Writer,
 		}
 	}
@@ -369,16 +365,6 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(outbound.Reader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		managedWriter := registerManagedLink(&d.LinkManagers, user.Email, outbound.Writer, outbound.Reader)
-		outbound.Writer = managedWriter
-		if w != nil {
-			// See the matching comment in getLink - CanSpliceCopy=3 here is a
-			// permanent, silent (until this log line) splice fast-path opt-out
-			// for the connection's whole lifetime.
-			errors.LogInfo(ctx, "speed limit active for ", user.Email, ", disabling kernel splice for this connection")
-			sessionInbound.CanSpliceCopy = 3
-			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
-		}
 		var t *counter.TrafficCounter
 		if c, ok := d.Counter.Load(sessionInbound.Tag); ok {
 			t = c.(*counter.TrafficCounter)
@@ -390,14 +376,31 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		}
 
 		ts := t.GetCounter(user.Email)
-		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
+		var upReader buf.Reader = outbound.Reader
+		if w != nil {
+			// See the matching comment in getLink - CanSpliceCopy=3 here is a
+			// permanent, silent (until this log line) splice fast-path opt-out
+			// for the connection's whole lifetime. Enforce rate limiting on BOTH
+			// downlink (outbound.Writer) and uplink (outbound.Reader) so VLESS,
+			// Hysteria2, and TUIC cannot bypass upload speed limits.
+			errors.LogInfo(ctx, "speed limit active for ", user.Email, ", disabling kernel splice for this connection")
+			sessionInbound.CanSpliceCopy = 3
+			upReader = rate.NewRateLimitReader(ctx, upReader, w)
+		}
 		outbound.Reader = &CounterReader{
-			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
+			Reader:  upReader,
 			Counter: &ts.UpCounter,
 		}
-		managedWriter.manager.AddLink(managedWriter, outbound.Reader)
+		// Register once with the raw underlying writer (so CloseAll can close
+		// VisionWriter directly) and the final CounterReader (so Interrupt
+		// cascades through CounterReader -> rate.Reader -> raw reader).
+		managedWriter := registerManagedLink(&d.LinkManagers, user.Email, outbound.Writer, outbound.Reader)
+		outbound.Writer = managedWriter
+		if w != nil {
+			outbound.Writer = rate.NewRateLimitWriter(ctx, outbound.Writer, w)
+		}
 		outbound.Writer = &dispatcher.SizeStatWriter{
-			Counter: downcounter,
+			Counter: ts.DownXrayCounter(),
 			Writer:  outbound.Writer,
 		}
 	}
@@ -407,7 +410,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		d.routedDispatch(ctx, outbound, destination)
 	} else {
 		cReader := &cachedReader{
-			reader: outbound.Reader.(buf.TimeoutReader),
+			reader: newCancellableTimeoutReader(outbound.Reader),
 		}
 		outbound.Reader = cReader
 		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
@@ -423,7 +426,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 				protocol = resComp.ProtocolForDomainResult()
 			}
 			isFakeIP := false
-			if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
+			if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && ob.Target.Address.Family().IsIP() && fkr0.IsIPInIPPool(ob.Target.Address) {
 				isFakeIP = true
 			}
 			if sniffingRequest.RouteOnly && protocol != "fakedns" && protocol != "fakedns+others" && !isFakeIP {

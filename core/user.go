@@ -46,10 +46,14 @@ func (v *V2Core) GetUserManager(tag string) (proxy.UserManager, error) {
 }
 
 func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
+	if len(users) == 0 {
+		return nil
+	}
 	userManager, err := vc.GetUserManager(tag)
 	if err != nil {
 		return fmt.Errorf("get user manager error: %s", err)
 	}
+	disp := vc.dispatcher
 	var user string
 	vc.users.mapLock.Lock()
 	defer vc.users.mapLock.Unlock()
@@ -62,20 +66,25 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 			return err
 		}
 		delete(vc.users.uidMap, user)
-		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
-			tc := v.(*counter.TrafficCounter)
-			tc.Delete(user)
-		}
-		if v, ok := vc.dispatcher.LinkManagers.Load(user); ok {
-			lm := v.(*dispatcher.LinkManager)
-			lm.CloseAll()
-			vc.dispatcher.LinkManagers.Delete(user)
+		if disp != nil {
+			if v, ok := disp.Counter.Load(tag); ok {
+				tc := v.(*counter.TrafficCounter)
+				tc.Delete(user)
+			}
+			if v, ok := disp.LinkManagers.Load(user); ok {
+				lm := v.(*dispatcher.LinkManager)
+				lm.CloseAll()
+				disp.LinkManagers.Delete(user)
+			}
 		}
 	}
 	return nil
 }
 
 func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
+	if vc == nil || vc.dispatcher == nil {
+		return nil, nil
+	}
 	trafficSlice := make([]panel.UserTraffic, 0)
 	vc.users.mapLock.RLock()
 	defer vc.users.mapLock.RUnlock()
@@ -111,13 +120,37 @@ func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserT
 	return nil, nil
 }
 
+// GetUserLiveTraffic returns current un-drained Up+Down bytes per UID for tag.
+// Used by online device reporting when DeviceOnlineMinTraffic is smaller than
+// NodeReportMinTraffic so below-reportmin users with enough traffic still qualify.
+func (vc *V2Core) GetUserLiveTraffic(tag string) map[int]int64 {
+	if vc == nil || vc.dispatcher == nil {
+		return nil
+	}
+	vc.users.mapLock.RLock()
+	defer vc.users.mapLock.RUnlock()
+	v, ok := vc.dispatcher.Counter.Load(tag)
+	if !ok {
+		return nil
+	}
+	res := make(map[int]int64)
+	c := v.(*counter.TrafficCounter)
+	c.Counters.Range(func(key, value interface{}) bool {
+		email := key.(string)
+		if uid := vc.users.uidMap[email]; uid != 0 {
+			ts := value.(*counter.TrafficStorage)
+			res[uid] += ts.UpCounter.Load() + ts.DownCounter.Load()
+		}
+		return true
+	})
+	return res
+}
+
 // RollbackUserTraffic adds previously-collected traffic back to the live
 // counters after a failed report, so the next push_interval re-sends it
 // instead of losing it (GetUserTrafficSlice already Swap(0)'d the counters).
-// atomic Add is safe against the data path concurrently adding fresh bytes —
-// both accumulate and are reported next round.
 func (vc *V2Core) RollbackUserTraffic(tag string, traffic []panel.UserTraffic) {
-	if len(traffic) == 0 {
+	if len(traffic) == 0 || vc == nil || vc.dispatcher == nil {
 		return
 	}
 	byUID := make(map[int][2]int64, len(traffic))
@@ -144,6 +177,9 @@ func (vc *V2Core) RollbackUserTraffic(tag string, traffic []panel.UserTraffic) {
 }
 
 func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
+	if len(p.Users) == 0 {
+		return 0, nil
+	}
 	v.users.mapLock.Lock()
 	defer v.users.mapLock.Unlock()
 	for i := range p.Users {
@@ -281,15 +317,13 @@ func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey 
 			keyLength = 16
 		case "2022-blake3-aes-256-gcm":
 			keyLength = 32
-		case "2022-blake3-chacha20-poly1305":
-			keyLength = 32
 		default:
-			// Used to fall through with keyLength left at its zero value,
-			// silently slicing userInfo.Uuid[:0] into an empty key - every
-			// user on the node would get a shadowsocks_2022 account with an
-			// empty base64 key instead of a build error, failing at auth
-			// time on every connection with no indication why.
-			return nil, fmt.Errorf("unsupported shadowsocks-2022 cipher: %s", cypher)
+			// Multi-user Shadowsocks-2022 (SIP022 EIH) in Xray-core only supports
+			// blake3-aes-128-gcm and blake3-aes-256-gcm.
+			return nil, fmt.Errorf("unsupported multi-user shadowsocks-2022 cipher: %s", cypher)
+		}
+		if len(userInfo.Uuid) < keyLength {
+			return nil, fmt.Errorf("shadowsocks-2022 user %d uuid length %d < required %d", userInfo.Id, len(userInfo.Uuid), keyLength)
 		}
 		ssAccount := &shadowsocks_2022.Account{
 			Key: base64.StdEncoding.EncodeToString([]byte(userInfo.Uuid[:keyLength])),

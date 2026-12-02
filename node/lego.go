@@ -1,31 +1,35 @@
 package node
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
-	"encoding/json"
-
+	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/challenge/http01"
+	"github.com/go-acme/lego/v4/lego"
 	"github.com/go-acme/lego/v4/providers/dns"
 	"github.com/go-acme/lego/v4/registration"
-
-	"github.com/go-acme/lego/v4/certcrypto"
-	"github.com/go-acme/lego/v4/lego"
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/file"
 )
+
+// dnsEnvMu serializes process-global os.Setenv calls when multiple nodes use
+// CertMode="dns" concurrently, restoring previous env vars after provider init.
+var dnsEnvMu sync.Mutex
 
 type Lego struct {
 	client *lego.Client
@@ -41,7 +45,7 @@ func NewLego(config *panel.CertInfo) (*Lego, error) {
 		return nil, fmt.Errorf("create user error: %s", err)
 	}
 	c := lego.NewConfig(user)
-	c.Certificate.KeyType = certcrypto.RSA2048
+	c.Certificate.KeyType = certcrypto.EC256
 	client, err := lego.NewClient(c)
 	if err != nil {
 		return nil, err
@@ -57,16 +61,6 @@ func NewLego(config *panel.CertInfo) (*Lego, error) {
 	return &l, nil
 }
 
-func checkPath(p string) error {
-	if !file.IsExist(path.Dir(p)) {
-		err := os.MkdirAll(path.Dir(p), 0755)
-		if err != nil {
-			return fmt.Errorf("create dir error: %s", err)
-		}
-	}
-	return nil
-}
-
 func (l *Lego) SetProvider() error {
 	switch l.config.CertMode {
 	case "http":
@@ -75,10 +69,26 @@ func (l *Lego) SetProvider() error {
 			return err
 		}
 	case "dns":
+		dnsEnvMu.Lock()
+		prevEnv := make(map[string]*string, len(l.config.DNSEnv))
 		for k, v := range l.config.DNSEnv {
-			os.Setenv(k, v)
+			if old, exists := os.LookupEnv(k); exists {
+				oldCopy := old
+				prevEnv[k] = &oldCopy
+			} else {
+				prevEnv[k] = nil
+			}
+			_ = os.Setenv(k, v)
 		}
 		p, err := dns.NewDNSChallengeProviderByName(l.config.Provider)
+		for k, old := range prevEnv {
+			if old == nil {
+				_ = os.Unsetenv(k)
+			} else {
+				_ = os.Setenv(k, *old)
+			}
+		}
+		dnsEnvMu.Unlock()
 		if err != nil {
 			return fmt.Errorf("create dns challenge provider error: %s", err)
 		}
@@ -107,25 +117,15 @@ func (l *Lego) CreateCert() (err error) {
 }
 
 func (l *Lego) RenewCert() error {
-	file, err := os.ReadFile(l.config.CertFile)
+	certFile, err := os.ReadFile(l.parseParams(l.config.CertFile))
 	if err != nil {
 		return fmt.Errorf("read cert file error: %s", err)
 	}
-	// CheckCert returns (false, daysLeft, err) on a parse failure, (false,
-	// daysLeft, nil) when the cert is still valid, or (true, daysLeft, nil)
-	// when renewal is due - checking err first (instead of branching on the
-	// bool first, which took the "no renewal needed" path on ANY parse
-	// failure, silently) so a corrupted/truncated on-disk cert file surfaces
-	// as a real error instead of permanently and silently disabling renewal.
-	needsRenewal, daysLeft, err := l.CheckCert(file)
+	needsRenewal, daysLeft, err := l.CheckCert(certFile)
 	if err != nil {
 		return fmt.Errorf("check cert error: %s", err)
 	}
 	if !needsRenewal {
-		// Log the expiry status even on the happy path - previously the
-		// whole "still valid" branch was completely silent, so an operator
-		// had no way to see that renewal was actually working / how close
-		// to expiry a cert was without inspecting the file by hand.
 		log.Infof("cert %s valid for %d more days, no renewal needed", l.config.CertDomain, daysLeft)
 		return nil
 	}
@@ -134,10 +134,12 @@ func (l *Lego) RenewCert() error {
 	} else {
 		log.Infof("cert %s expires in %d days, attempting renewal", l.config.CertDomain, daysLeft)
 	}
-	res, err := l.client.Certificate.Renew(certificate.Resource{
+	res, err := l.client.Certificate.RenewWithOptions(certificate.Resource{
 		Domain:      l.config.CertDomain,
-		Certificate: file,
-	}, true, false, "")
+		Certificate: certFile,
+	}, &certificate.RenewOptions{
+		Bundle: true,
+	})
 	if err != nil {
 		return err
 	}
@@ -157,26 +159,18 @@ func (l *Lego) CheckCert(file []byte) (needsRenewal bool, daysLeft int, err erro
 	daysLeft = int(time.Until(cert.NotAfter).Hours() / 24.0)
 	return daysLeft <= 30, daysLeft, nil
 }
-func (l *Lego) parseParams(path string) string {
+
+func (l *Lego) parseParams(p string) string {
 	r := strings.NewReplacer("{domain}", l.config.CertDomain,
 		"{email}", l.config.Email)
-	return r.Replace(path)
+	return r.Replace(p)
 }
+
 func (l *Lego) writeCert(certificates *certificate.Resource) error {
-	err := checkPath(l.config.CertFile)
-	if err != nil {
-		return fmt.Errorf("check path error: %s", err)
-	}
-	err = os.WriteFile(l.parseParams(l.config.CertFile), certificates.Certificate, 0644)
-	if err != nil {
+	if err := writeFileAtomic(l.parseParams(l.config.CertFile), certificates.Certificate, 0644); err != nil {
 		return err
 	}
-	err = checkPath(l.config.KeyFile)
-	if err != nil {
-		return fmt.Errorf("check path error: %s", err)
-	}
-	err = os.WriteFile(l.parseParams(l.config.KeyFile), certificates.PrivateKey, 0644)
-	if err != nil {
+	if err := writeFileAtomic(l.parseParams(l.config.KeyFile), certificates.PrivateKey, 0600); err != nil {
 		return err
 	}
 	return nil
@@ -199,24 +193,24 @@ func (u *User) GetPrivateKey() crypto.PrivateKey {
 	return u.key
 }
 
-func NewLegoUser(path string, email string) (*User, error) {
+func NewLegoUser(userPath string, email string) (*User, error) {
 	var user User
-	if file.IsExist(path) {
-		err := user.Load(path)
+	if file.IsExist(userPath) {
+		err := user.Load(userPath)
 		if err != nil {
 			return nil, err
 		}
 		if user.Email != email {
 			user.Registration = nil
 			user.Email = email
-			err := registerUser(&user, path)
+			err := registerUser(&user, userPath)
 			if err != nil {
 				return nil, err
 			}
 		}
 	} else {
 		user.Email = email
-		err := registerUser(&user, path)
+		err := registerUser(&user, userPath)
 		if err != nil {
 			return nil, err
 		}
@@ -224,7 +218,7 @@ func NewLegoUser(path string, email string) (*User, error) {
 	return &user, nil
 }
 
-func registerUser(user *User, path string) error {
+func registerUser(user *User, userPath string) error {
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return fmt.Errorf("generate key error: %s", err)
@@ -240,7 +234,7 @@ func registerUser(user *User, path string) error {
 		return err
 	}
 	user.Registration = reg
-	err = user.Save(path)
+	err = user.Save(userPath)
 	if err != nil {
 		return fmt.Errorf("save user error: %s", err)
 	}
@@ -255,47 +249,41 @@ func EncodePrivate(privKey *ecdsa.PrivateKey) (string, error) {
 	pemEncoded := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: encoded})
 	return string(pemEncoded), nil
 }
-func (u *User) Save(path string) error {
-	err := checkPath(path)
-	if err != nil {
-		return fmt.Errorf("check path error: %s", err)
+
+func (u *User) Save(userPath string) error {
+	ecKey, ok := u.key.(*ecdsa.PrivateKey)
+	if !ok {
+		return fmt.Errorf("unexpected private key type %T", u.key)
 	}
-	u.KeyEncoded, _ = EncodePrivate(u.key.(*ecdsa.PrivateKey))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	encoded, err := EncodePrivate(ecKey)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode private key error: %w", err)
 	}
-	err = json.NewEncoder(f).Encode(u)
-	if err != nil {
-		return fmt.Errorf("marshal json error: %s", err)
+	u.KeyEncoded = encoded
+	defer func() {
+		u.KeyEncoded = ""
+	}()
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(u); err != nil {
+		return fmt.Errorf("marshal json error: %w", err)
 	}
-	u.KeyEncoded = ""
-	return nil
+	return writeFileAtomic(userPath, buf.Bytes(), 0600)
 }
 
 func (u *User) DecodePrivate(pemEncodedPriv string) (*ecdsa.PrivateKey, error) {
 	blockPriv, _ := pem.Decode([]byte(pemEncodedPriv))
-	// pem.Decode returns a nil block (per its own documented contract) when
-	// no PEM data is found - an empty/garbage KeyEncoded (corrupted lego user
-	// file) used to panic here with a nil pointer dereference, crashing the
-	// whole v2node process, since this is reached both at startup and from
-	// the daily cert-renewal goroutine with no recover anywhere upstream.
 	if blockPriv == nil {
 		return nil, fmt.Errorf("decode private key: no PEM data found")
 	}
-	x509EncodedPriv := blockPriv.Bytes
-	privateKey, err := x509.ParseECPrivateKey(x509EncodedPriv)
-	return privateKey, err
+	return x509.ParseECPrivateKey(blockPriv.Bytes)
 }
 
-func (u *User) Load(path string) error {
-	data, err := os.ReadFile(path)
+func (u *User) Load(userPath string) error {
+	data, err := os.ReadFile(userPath)
 	if err != nil {
 		return fmt.Errorf("open file error: %s", err)
 	}
-
-	err = json.Unmarshal(data, u)
-	if err != nil {
+	if err := json.Unmarshal(data, u); err != nil {
 		return fmt.Errorf("unmarshal json error: %s", err)
 	}
 	u.key, err = u.DecodePrivate(u.KeyEncoded)

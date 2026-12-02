@@ -2,14 +2,23 @@ name: Publish Docker image
 
 on:
   workflow_dispatch:
+    inputs:
+      goamd64:
+        description: "Optional GOAMD64 microarchitecture level for amd64 (e.g. v3)"
+        required: false
+        default: ""
+      pgo_profile:
+        description: "Go PGO profile mode (auto, off, or path)"
+        required: false
+        default: "auto"
   push:
     branches:
-      - 'master'
+      - 'main'
   release:
     types: [published]
   pull_request:
     branches:
-      - 'master'
+      - 'main'
 
 permissions:
   contents: read
@@ -65,6 +74,10 @@ jobs:
         with:
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}-${{ github.sha }}
+            GOAMD64=${{ github.event.inputs.goamd64 || '' }}
+            PGO_PROFILE=${{ github.event.inputs.pgo_profile || 'auto' }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Export digest

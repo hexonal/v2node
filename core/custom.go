@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -44,29 +45,68 @@ func hasOutboundWithTag(list []*core.OutboundHandlerConfig, tag string) bool {
 	return false
 }
 
-func GetCustomConfig(infos []*panel.NodeInfo, outCfg vconf.OutboundConfig) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, error) {
-	//dns
+const internalDNSInboundTag = "dns_in"
+
+func parseNameServerConfig(raw string) *coreConf.NameServerConfig {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	ns := &coreConf.NameServerConfig{}
+	// Support plain host:port (e.g. "1.1.1.1:5353" or "[2606:4700:4700::1111]:53")
+	// while passing URL schemes (https+local://, quic+local://, tcp+local://)
+	// and bare IPs/hostnames ("1.1.1.1", "localhost") straight to xnet.ParseAddress.
+	if !strings.Contains(raw, "://") {
+		if host, portStr, err := net.SplitHostPort(raw); err == nil {
+			if p, perr := strconv.ParseUint(portStr, 10, 16); perr == nil && p > 0 {
+				ns.Address = &coreConf.Address{Address: xnet.ParseAddress(host)}
+				ns.Port = uint16(p)
+				return ns
+			}
+		}
+	}
+	ns.Address = &coreConf.Address{Address: xnet.ParseAddress(raw)}
+	return ns
+}
+
+func GetCustomConfig(infos []*panel.NodeInfo, outCfg vconf.OutboundConfig, dnsCfg *vconf.DNSConfig) (*dns.Config, []*core.OutboundHandlerConfig, *router.Config, error) {
+	// dns
 	queryStrategy := "UseIPv4v6"
 	if !hasPublicIPv6() {
 		queryStrategy = "UseIPv4"
 	}
-	coreDnsConfig := &coreConf.DNSConfig{
-		Servers: []*coreConf.NameServerConfig{
+	if dnsCfg != nil && strings.TrimSpace(dnsCfg.QueryStrategy) != "" {
+		queryStrategy = strings.TrimSpace(dnsCfg.QueryStrategy)
+	}
+	var servers []*coreConf.NameServerConfig
+	if dnsCfg.HasServers() {
+		for _, raw := range dnsCfg.Servers {
+			if ns := parseNameServerConfig(raw); ns != nil {
+				servers = append(servers, ns)
+			}
+		}
+	}
+	if len(servers) == 0 {
+		servers = []*coreConf.NameServerConfig{
 			{
 				Address: &coreConf.Address{
 					Address: xnet.ParseAddress("localhost"),
 				},
 			},
-		},
-		QueryStrategy: queryStrategy,
+		}
 	}
-	//outbound
-	// Used to discard these errors with `_` - a Build() failure (e.g. an
-	// operator typo in config.json's Outbound.DomainStrategy that xray-core's
-	// own FreedomConfig.Build() validation rejects) left a nil
-	// *core.OutboundHandlerConfig appended into the list, which crashes the
-	// whole process later when xray-core actually instantiates it, far from
-	// this actual root cause.
+	coreDnsConfig := &coreConf.DNSConfig{
+		Tag:                    internalDNSInboundTag,
+		Servers:                servers,
+		QueryStrategy:          queryStrategy,
+		DisableCache:           dnsCfg.ResolvedDisableCache(),
+		ServeStale:             dnsCfg.ResolvedServeStale(),
+		ServeExpiredTTL:        dnsCfg.ResolvedServeExpiredTTL(),
+		DisableFallback:        dnsCfg.ResolvedDisableFallback(),
+		DisableFallbackIfMatch: dnsCfg.ResolvedDisableFallbackIfMatch(),
+		EnableParallelQuery:    dnsCfg.ResolvedEnableParallelQuery(),
+	}
+	// outbound
 	defaultoutbound, err := buildDefaultOutbound(outCfg)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("build default outbound error: %s", err)
@@ -77,21 +117,28 @@ func GetCustomConfig(infos []*panel.NodeInfo, outCfg vconf.OutboundConfig) (*dns
 		return nil, nil, nil, fmt.Errorf("build block outbound error: %s", err)
 	}
 	coreOutboundConfig = append(coreOutboundConfig, block)
-	dns, err := buildDnsOutbound()
+	dnsOut, err := buildDnsOutbound()
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("build dns outbound error: %s", err)
 	}
-	coreOutboundConfig = append(coreOutboundConfig, dns)
+	coreOutboundConfig = append(coreOutboundConfig, dnsOut)
 
-	//route
+	// route
 	domainStrategy := "AsIs"
+	// Route Xray's own upstream DNS queries (tagged "dns_in") directly to Default
+	// BEFORE the port-53 -> dns_out rule so classic UDP DNS servers (e.g. 1.1.1.1)
+	// never loop back into dns_out.
+	dnsBypassRule, _ := json.Marshal(map[string]interface{}{
+		"inboundTag":  []string{internalDNSInboundTag},
+		"outboundTag": "Default",
+	})
 	dnsRule, _ := json.Marshal(map[string]interface{}{
 		"port":        "53",
 		"network":     "udp",
 		"outboundTag": "dns_out",
 	})
 	coreRouterConfig := &coreConf.RouterConfig{
-		RuleList:       []json.RawMessage{dnsRule},
+		RuleList:       []json.RawMessage{dnsBypassRule, dnsRule},
 		DomainStrategy: &domainStrategy,
 	}
 
@@ -105,10 +152,9 @@ func GetCustomConfig(infos []*panel.NodeInfo, outCfg vconf.OutboundConfig) (*dns
 				if route.ActionValue == nil {
 					continue
 				}
-				server := &coreConf.NameServerConfig{
-					Address: &coreConf.Address{
-						Address: xnet.ParseAddress(*route.ActionValue),
-					},
+				server := parseNameServerConfig(*route.ActionValue)
+				if server == nil {
+					continue
 				}
 				if len(route.Match) != 0 {
 					server.Domains = route.Match

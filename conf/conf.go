@@ -17,8 +17,78 @@ type Conf struct {
 	PolicyConfig PolicyConfig `mapstructure:"Policy"`
 	// OutboundConfig tunes the single shared freedom "Default" outbound.
 	// Process-global (one Default outbound per instance); an absent "Outbound"
-	// section reproduces the previous hardcoded UseIPv4v6 + HappyEyeballs{250,4}.
+	// section uses UseIPv4v6 + HappyEyeballs{TryDelayMs:120, Interleave:1, MaxConcurrentTry:4}.
 	OutboundConfig OutboundConfig `mapstructure:"Outbound"`
+	// DNSConfig optionally configures cached upstream DNS servers (UDP/DoH/DoQ/IP)
+	// with RFC 8767 ServeStale + parallel query. Nil / empty Servers preserves the
+	// legacy "localhost" fallback for smooth backwards compatibility.
+	DNSConfig *DNSConfig `mapstructure:"DNS"`
+}
+
+// DNSConfig configures Xray-core's in-process DNS resolver. When Servers is
+// populated with non-"localhost" servers (e.g. "1.1.1.1", "8.8.8.8",
+// "https+local://1.1.1.1/dns-query", "quic+local://dns.adguard-dns.com"),
+// Xray caches answers in memory with ServeStale + EnableParallelQuery enabled
+// by default.
+type DNSConfig struct {
+	Servers                []string `mapstructure:"Servers"`
+	QueryStrategy          string   `mapstructure:"QueryStrategy"`
+	DisableCache           *bool    `mapstructure:"DisableCache"`
+	ServeStale             *bool    `mapstructure:"ServeStale"`
+	ServeExpiredTTL        *uint32  `mapstructure:"ServeExpiredTTL"`
+	DisableFallback        *bool    `mapstructure:"DisableFallback"`
+	DisableFallbackIfMatch *bool    `mapstructure:"DisableFallbackIfMatch"`
+	EnableParallelQuery    *bool    `mapstructure:"EnableParallelQuery"`
+}
+
+const (
+	DefaultDNSServeExpiredTTL = uint32(86400)
+)
+
+func (d *DNSConfig) HasServers() bool {
+	return d != nil && len(d.Servers) > 0
+}
+
+func (d *DNSConfig) ResolvedDisableCache() bool {
+	if d == nil || d.DisableCache == nil {
+		return false
+	}
+	return *d.DisableCache
+}
+
+func (d *DNSConfig) ResolvedServeStale() bool {
+	if d == nil || d.ServeStale == nil {
+		return true
+	}
+	return *d.ServeStale
+}
+
+func (d *DNSConfig) ResolvedServeExpiredTTL() uint32 {
+	if d == nil || d.ServeExpiredTTL == nil {
+		return DefaultDNSServeExpiredTTL
+	}
+	return *d.ServeExpiredTTL
+}
+
+func (d *DNSConfig) ResolvedDisableFallback() bool {
+	if d == nil || d.DisableFallback == nil {
+		return false
+	}
+	return *d.DisableFallback
+}
+
+func (d *DNSConfig) ResolvedDisableFallbackIfMatch() bool {
+	if d == nil || d.DisableFallbackIfMatch == nil {
+		return false
+	}
+	return *d.DisableFallbackIfMatch
+}
+
+func (d *DNSConfig) ResolvedEnableParallelQuery() bool {
+	if d == nil || d.EnableParallelQuery == nil {
+		return true
+	}
+	return *d.EnableParallelQuery
 }
 
 // PolicyConfig overrides xray-core's per-connection policy (previously
@@ -179,10 +249,15 @@ type SniffingConfig struct {
 const (
 	DefaultSniffingEnabled      = true
 	DefaultSniffingMetadataOnly = false
-	DefaultSniffingRouteOnly    = false
+	DefaultSniffingRouteOnly    = true
 )
 
 var defaultSniffingDestOverride = []string{"http", "tls", "quic"}
+
+// HasExplicitEnabled reports whether the operator explicitly configured Sniffing.Enabled.
+func (s *SniffingConfig) HasExplicitEnabled() bool {
+	return s != nil && s.Enabled != nil
+}
 
 func (s *SniffingConfig) ResolvedEnabled() bool {
 	if s == nil || s.Enabled == nil {
@@ -212,47 +287,81 @@ func (s *SniffingConfig) ResolvedRouteOnly() bool {
 	return *s.RouteOnly
 }
 
-// SockoptConfig exposes a curated subset of xray's SocketConfig TCP knobs.
-// Every field defaults to "unset" (0 / "" / nil): the corresponding sockopt
-// is NOT applied, keeping the xray/kernel default. This matters because some
-// container kernels reject certain sockopts (see InboundTFO's ENOPROTOOPT
-// note); attaching nothing by default is the safe path.
-type SockoptConfig struct {
-	TCPKeepAliveIdle     *int32 `mapstructure:"TcpKeepAliveIdle"`
-	TCPKeepAliveInterval *int32 `mapstructure:"TcpKeepAliveInterval"`
-	TCPUserTimeout       *int32 `mapstructure:"TcpUserTimeout"`
-	TCPCongestion        string `mapstructure:"TcpCongestion"`
-	TcpMptcp             *bool  `mapstructure:"TcpMptcp"`
+// CustomSockoptConfig mirrors xray-core's CustomSockoptConfig so operators can
+// apply arbitrary OS socket options (e.g. Linux TCP_NOTSENT_LOWAT=16384).
+type CustomSockoptConfig struct {
+	System  string `mapstructure:"System"`
+	Network string `mapstructure:"Network"`
+	Level   string `mapstructure:"Level"`
+	Opt     string `mapstructure:"Opt"`
+	Value   string `mapstructure:"Value"`
+	Type    string `mapstructure:"Type"`
 }
 
-// HasAny reports whether any knob is actually set. Callers use it to skip
-// attaching a SocketConfig entirely when nothing needs tuning, so the
-// no-config path stays identical to before.
+// SockoptConfig exposes xray's SocketConfig TCP knobs.
+// KeepAlive (30s idle / 15s interval) and TCP_USER_TIMEOUT (20000ms) default
+// to active values to promptly reap half-open dead peers (including 24h splice
+// connections on mobile networks). Set TcpKeepAliveIdle/Interval to -1 to
+// disable keepalive, or TcpUserTimeout to 0 to disable TCP_USER_TIMEOUT.
+type SockoptConfig struct {
+	TCPKeepAliveIdle     *int32                `mapstructure:"TcpKeepAliveIdle"`
+	TCPKeepAliveInterval *int32                `mapstructure:"TcpKeepAliveInterval"`
+	TCPUserTimeout       *int32                `mapstructure:"TcpUserTimeout"`
+	TCPCongestion        string                `mapstructure:"TcpCongestion"`
+	TCPMaxSeg            *int32                `mapstructure:"TcpMaxSeg"`
+	TCPWindowClamp       *int32                `mapstructure:"TcpWindowClamp"`
+	TcpMptcp             *bool                 `mapstructure:"TcpMptcp"`
+	CustomSockopt        []CustomSockoptConfig `mapstructure:"CustomSockopt"`
+}
+
+const (
+	DefaultTCPKeepAliveIdle     = int32(30)
+	DefaultTCPKeepAliveInterval = int32(15)
+	DefaultTCPUserTimeout       = int32(20000)
+)
+
+// HasAny reports whether any knob is explicitly set in config.json.
 func (s *SockoptConfig) HasAny() bool {
 	if s == nil {
 		return false
 	}
 	return s.TCPKeepAliveIdle != nil || s.TCPKeepAliveInterval != nil ||
-		s.TCPUserTimeout != nil || s.TCPCongestion != "" || s.TcpMptcp != nil
+		s.TCPUserTimeout != nil || s.TCPCongestion != "" ||
+		s.TCPMaxSeg != nil || s.TCPWindowClamp != nil ||
+		s.TcpMptcp != nil || len(s.CustomSockopt) > 0
+}
+
+func (s *SockoptConfig) keepAliveDisabled() bool {
+	if s == nil {
+		return false
+	}
+	return (s.TCPKeepAliveIdle != nil && *s.TCPKeepAliveIdle < 0) ||
+		(s.TCPKeepAliveInterval != nil && *s.TCPKeepAliveInterval < 0)
 }
 
 func (s *SockoptConfig) ResolvedKeepAliveIdle() int32 {
 	if s == nil || s.TCPKeepAliveIdle == nil {
-		return 0
+		if s.keepAliveDisabled() {
+			return -1
+		}
+		return DefaultTCPKeepAliveIdle
 	}
 	return *s.TCPKeepAliveIdle
 }
 
 func (s *SockoptConfig) ResolvedKeepAliveInterval() int32 {
 	if s == nil || s.TCPKeepAliveInterval == nil {
-		return 0
+		if s.keepAliveDisabled() {
+			return -1
+		}
+		return DefaultTCPKeepAliveInterval
 	}
 	return *s.TCPKeepAliveInterval
 }
 
 func (s *SockoptConfig) ResolvedUserTimeout() int32 {
 	if s == nil || s.TCPUserTimeout == nil {
-		return 0
+		return DefaultTCPUserTimeout
 	}
 	return *s.TCPUserTimeout
 }
@@ -264,6 +373,20 @@ func (s *SockoptConfig) ResolvedCongestion() string {
 	return s.TCPCongestion
 }
 
+func (s *SockoptConfig) ResolvedMaxSeg() int32 {
+	if s == nil || s.TCPMaxSeg == nil {
+		return 0
+	}
+	return *s.TCPMaxSeg
+}
+
+func (s *SockoptConfig) ResolvedWindowClamp() int32 {
+	if s == nil || s.TCPWindowClamp == nil {
+		return 0
+	}
+	return *s.TCPWindowClamp
+}
+
 func (s *SockoptConfig) ResolvedMptcp() bool {
 	if s == nil || s.TcpMptcp == nil {
 		return false
@@ -271,16 +394,25 @@ func (s *SockoptConfig) ResolvedMptcp() bool {
 	return *s.TcpMptcp
 }
 
+func (s *SockoptConfig) ResolvedCustomSockopt() []CustomSockoptConfig {
+	if s == nil || len(s.CustomSockopt) == 0 {
+		return nil
+	}
+	return s.CustomSockopt
+}
+
 // HappyEyeballsConfig mirrors xray's HappyEyeballsConfig knobs that affect
 // outbound dialing latency (RFC 8305 racing).
 type HappyEyeballsConfig struct {
 	PrioritizeIPv6   *bool   `mapstructure:"PrioritizeIPv6"`
 	TryDelayMs       *uint64 `mapstructure:"TryDelayMs"`
+	Interleave       *uint32 `mapstructure:"Interleave"`
 	MaxConcurrentTry *uint32 `mapstructure:"MaxConcurrentTry"`
 }
 
 const (
-	DefaultHappyTryDelayMs       = uint64(250)
+	DefaultHappyTryDelayMs       = uint64(120)
+	DefaultHappyInterleave       = uint32(1)
 	DefaultHappyMaxConcurrentTry = uint32(4)
 	DefaultHappyPrioritizeIPv6   = false
 )
@@ -290,6 +422,13 @@ func (h *HappyEyeballsConfig) ResolvedTryDelayMs() uint64 {
 		return DefaultHappyTryDelayMs
 	}
 	return *h.TryDelayMs
+}
+
+func (h *HappyEyeballsConfig) ResolvedInterleave() uint32 {
+	if h == nil || h.Interleave == nil || *h.Interleave == 0 {
+		return DefaultHappyInterleave
+	}
+	return *h.Interleave
 }
 
 func (h *HappyEyeballsConfig) ResolvedMaxConcurrentTry() uint32 {

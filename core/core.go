@@ -71,7 +71,11 @@ func (v *V2Core) Close() error {
 	v.ihm = nil
 	v.ohm = nil
 	v.dispatcher = nil
+	if v.Server == nil {
+		return nil
+	}
 	err := v.Server.Close()
+	v.Server = nil
 	if err != nil {
 		return err
 	}
@@ -86,7 +90,7 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 		ErrorLog:  c.LogConfig.Output,
 	}
 	// Custom config
-	dnsConfig, outBoundConfig, routeConfig, err := GetCustomConfig(infos, c.OutboundConfig)
+	dnsConfig, outBoundConfig, routeConfig, err := GetCustomConfig(infos, c.OutboundConfig, c.DNSConfig)
 	if err != nil {
 		log.WithField("err", err).Panic("failed to build custom config")
 	}
@@ -94,15 +98,15 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	var inBoundConfig []*core.InboundHandlerConfig
 
 	// Policy config (overridable via the top-level "Policy" section in
-	// config.json; see conf.PolicyConfig for defaults/semantics)
+	// config.json; see conf.PolicyConfig for defaults/semantics).
+	// StatsUserUplink/Downlink are omitted because v2node tracks per-user
+	// traffic via its own counter.TrafficCounter in DefaultDispatcher.
 	levelPolicyConfig := &coreConf.Policy{
-		StatsUserUplink:   true,
-		StatsUserDownlink: true,
-		Handshake:         proto.Uint32(c.PolicyConfig.ResolvedHandshake()),
-		ConnectionIdle:    proto.Uint32(c.PolicyConfig.ResolvedConnectionIdle()),
-		UplinkOnly:        proto.Uint32(c.PolicyConfig.ResolvedUplinkOnly()),
-		DownlinkOnly:      proto.Uint32(c.PolicyConfig.ResolvedDownlinkOnly()),
-		BufferSize:        proto.Int32(c.PolicyConfig.ResolvedBufferSize()),
+		Handshake:      proto.Uint32(c.PolicyConfig.ResolvedHandshake()),
+		ConnectionIdle: proto.Uint32(c.PolicyConfig.ResolvedConnectionIdle()),
+		UplinkOnly:     proto.Uint32(c.PolicyConfig.ResolvedUplinkOnly()),
+		DownlinkOnly:   proto.Uint32(c.PolicyConfig.ResolvedDownlinkOnly()),
+		BufferSize:     proto.Int32(c.PolicyConfig.ResolvedBufferSize()),
 	}
 	corePolicyConfig := &coreConf.PolicyConfig{}
 	corePolicyConfig.Levels = map[uint32]*coreConf.Policy{0: levelPolicyConfig}
